@@ -41,12 +41,19 @@ static TELEGRAM_ABORT: Mutex<Option<tokio::task::AbortHandle>> = Mutex::new(None
 static MAX_ABORT: Mutex<Option<tokio::task::AbortHandle>> = Mutex::new(None);
 const MAX_MEDIA_BYTES: usize = 20 * 1024 * 1024;
 const PHOTO_DOWNLOAD_TRIES: u32 = 3;
+// Chat mode copies every MAX chat into one Telegram chat, so those messages share one lane.
+const SHARED_LANE: i64 = i64::MIN;
 const SENDER_GAP: &str = "\u{2003}\u{2003}";
 const STALL_AFTER_SECS: u64 = 180;
 const WORKER_STALL_SECS: u64 = 90;
-// Photo and video uploads outlive the 60s client timeout.
+// getUpdates must keep a positive long-poll timeout. Zero is short polling, for testing only.
+const TELEGRAM_POLL_SECS: u64 = 25;
+// A dead poll fails shortly after that wait. The limit stays above it so a live poll is not cut off.
+const TELEGRAM_POLL_LIMIT_SECS: u64 = TELEGRAM_POLL_SECS + 10;
+const TELEGRAM_CALL_SECS: u64 = 15;
+// Photo and video uploads outlive a normal Bot API call.
 const TELEGRAM_FILE_SECS: u64 = 300;
-const TELEGRAM_CONNECT_SECS: u64 = 30;
+const TELEGRAM_CONNECT_SECS: u64 = 10;
 const ERROR_ALERT: u64 = 100;
 // Telegram bots may only set reactions from the Bot API allowlist.
 const REACT_SENT: &str = "⚡";
@@ -470,7 +477,14 @@ async fn refuse_history(
 ) {
     eprintln!("bridge: history refused while MAX is {link:?}");
     sync_controls(http, config, link, panels).await;
-    post_status(http, config, tg_user, status_thread, text::HISTORY_NOT_READY).await;
+    post_status(
+        http,
+        config,
+        tg_user,
+        status_thread,
+        text::HISTORY_NOT_READY,
+    )
+    .await;
 }
 
 fn is_setup_command(text: &str) -> bool {
@@ -559,7 +573,16 @@ enum Wake {
     Telegram(Result<Vec<Update>, String>),
     TelegramStopped,
     Tick,
+    Outbox,
     Auth { changed: bool },
+}
+
+#[derive(Default)]
+struct Outbox {
+    lanes: HashMap<i64, Vec<Message>>,
+    tries: HashMap<i64, u32>,
+    wait_until: HashMap<i64, u64>,
+    history: HashMap<(i64, i64), bool>,
 }
 
 async fn sync_controls(
@@ -803,7 +826,7 @@ async fn run(config: Config) -> Result<(), String> {
     eprintln!("bridge: listening");
     let mut me: Option<i64> = None;
     let mut echoes = HashSet::<i64>::new();
-    let mut pending_media = Vec::<Message>::new();
+    let mut outbox = Outbox::default();
     loop {
         beat();
         if client.is_none() && config.store.read_session().ok().flatten().is_some() {
@@ -826,6 +849,30 @@ async fn run(config: Config) -> Result<(), String> {
         } else if client.is_none() {
             expect_max(false);
         }
+        if link == LinkState::Ready {
+            if let Some(active) = client.as_mut() {
+                if outbox_delay(&outbox, unix_secs()) == Some(0) {
+                    flush_outbox(
+                        &config,
+                        &mut http,
+                        active,
+                        &mut map,
+                        &mut links,
+                        &mut receipts,
+                        &mut topics,
+                        me,
+                        &mut seen,
+                        &mut outbox,
+                    )
+                    .await;
+                }
+            }
+        }
+        let retry_in = if link == LinkState::Ready {
+            outbox_delay(&outbox, unix_secs()).unwrap_or(0)
+        } else {
+            0
+        };
         let wake = tokio::select! {
             event = max_event(client.as_mut()) => Wake::Max(event),
             polled = poll_rx.recv() => match polled {
@@ -833,6 +880,7 @@ async fn run(config: Config) -> Result<(), String> {
                 None => Wake::TelegramStopped,
             },
             _ = tick.tick() => Wake::Tick,
+            _ = tokio::time::sleep(Duration::from_secs(retry_in)), if retry_in > 0 => Wake::Outbox,
             changed = auth_notes.changed() => Wake::Auth { changed: changed.is_ok() },
         };
         match wake {
@@ -852,6 +900,7 @@ async fn run(config: Config) -> Result<(), String> {
             Wake::Tick => {
                 maybe_alert(&http, &config).await;
             }
+            Wake::Outbox => {}
             Wake::TelegramStopped => {
                 record_error("telegram", "poll task stopped");
                 console_error("telegram poll stopped; starting again");
@@ -882,6 +931,7 @@ async fn run(config: Config) -> Result<(), String> {
                         &mut me,
                         &mut panels,
                         &mut logout_asks,
+                        &mut outbox,
                         &update,
                     )
                     .await
@@ -926,24 +976,6 @@ async fn run(config: Config) -> Result<(), String> {
                         {
                             eprintln!("bridge: receipt resync failed: {err}");
                         }
-                        let media_again = flush_pending_media(
-                            &config,
-                            &mut http,
-                            active,
-                            &mut map,
-                            &mut links,
-                            &mut receipts,
-                            &mut topics,
-                            me,
-                            &mut seen,
-                            &mut pending_media,
-                        )
-                        .await;
-                        if media_again > 0 {
-                            eprintln!(
-                                "bridge: sent {media_again} deferred media messages after reconnect"
-                            );
-                        }
                         match catch_up(
                             &config,
                             &mut http,
@@ -955,11 +987,13 @@ async fn run(config: Config) -> Result<(), String> {
                             me,
                             &mut seen,
                             &mut echoes,
-                            &mut pending_media,
+                            &mut outbox,
                         )
                         .await
                         {
-                            Ok(0) if restored => eprintln!("bridge: no missed messages"),
+                            Ok(0) if restored && !outbox_pending(&outbox) => {
+                                eprintln!("bridge: no missed messages")
+                            }
                             Ok(0) => {}
                             Ok(count) => eprintln!("bridge: forwarded {count} missed messages"),
                             Err(err) => eprintln!("bridge: catch-up failed: {err}"),
@@ -1019,7 +1053,7 @@ async fn run(config: Config) -> Result<(), String> {
                     let Some(active) = client.as_mut() else {
                         continue;
                     };
-                    if echoes.remove(&message.id) {
+                    if echoes.contains(&message.id) {
                         for item in &message.media {
                             if let Media::Video { video_type, .. } = item {
                                 eprintln!(
@@ -1028,17 +1062,21 @@ async fn run(config: Config) -> Result<(), String> {
                                 );
                             }
                         }
-                        mark_seen(&mut seen, &config.store, &message);
+                        if mark_seen_ready(&outbox, config.mode, &mut seen, &config.store, &message)
+                        {
+                            echoes.remove(&message.id);
+                        }
                         continue;
                     }
                     if !is_unseen(&message, cursor_of(&seen, message.chat_id)) {
                         continue;
                     }
                     if !forward_message(&message, me) || skipped_status(&message) {
-                        mark_seen(&mut seen, &config.store, &message);
+                        mark_seen_ready(&outbox, config.mode, &mut seen, &config.store, &message);
                         continue;
                     }
-                    if let Err(err) = forward_max(
+                    enqueue_outbox(&mut outbox, config.mode, message, false);
+                    flush_outbox(
                         &config,
                         &mut http,
                         active,
@@ -1046,25 +1084,11 @@ async fn run(config: Config) -> Result<(), String> {
                         &mut links,
                         &mut receipts,
                         &mut topics,
-                        &message,
                         me,
-                        false,
+                        &mut seen,
+                        &mut outbox,
                     )
-                    .await
-                    {
-                        if media_deferred(&err) {
-                            eprintln!("bridge: {err}; will retry when MAX is live");
-                            note_pending_media(&mut pending_media, &message);
-                        } else {
-                            eprintln!("bridge: telegram send failed");
-                            record_error("telegram", &err);
-                            if let Ok(fresh) = telegram_http().await {
-                                http = fresh;
-                            }
-                        }
-                    } else {
-                        mark_seen(&mut seen, &config.store, &message);
-                    }
+                    .await;
                 }
             },
         }
@@ -1332,6 +1356,7 @@ fn media_deferred(err: &str) -> bool {
     err.starts_with("media deferred:")
 }
 
+#[cfg(test)]
 fn note_pending_media(pending: &mut Vec<Message>, message: &Message) {
     if pending.iter().any(|item| item.id == message.id) {
         return;
@@ -1339,7 +1364,150 @@ fn note_pending_media(pending: &mut Vec<Message>, message: &Message) {
     pending.push(message.clone());
 }
 
-async fn flush_pending_media(
+fn outbox_lane(mode: Mode, chat_id: i64) -> i64 {
+    match mode {
+        Mode::Thread => chat_id,
+        Mode::Chat => SHARED_LANE,
+    }
+}
+
+fn enqueue_outbox(outbox: &mut Outbox, mode: Mode, message: Message, history: bool) {
+    let Some(chat_id) = message.chat_id else {
+        return;
+    };
+    let message_id = message.id;
+    let lane = outbox_lane(mode, chat_id);
+    let queue = outbox.lanes.entry(lane).or_default();
+    if let Some(index) = queue
+        .iter()
+        .position(|item| item.chat_id == Some(chat_id) && item.id == message_id)
+    {
+        if history {
+            queue[index] = message;
+        }
+    } else {
+        queue.push(message);
+    }
+    queue.sort_by_key(|item| (item.time, item.id));
+    if history {
+        outbox.history.insert((chat_id, message_id), true);
+    }
+}
+
+fn due_lanes(outbox: &Outbox, now: u64) -> Vec<i64> {
+    let mut lanes: Vec<i64> = outbox
+        .lanes
+        .iter()
+        .filter(|(lane, queue)| {
+            !queue.is_empty() && outbox.wait_until.get(lane).copied().unwrap_or(0) <= now
+        })
+        .map(|(lane, _)| *lane)
+        .collect();
+    lanes.sort_by_key(|lane| {
+        outbox
+            .lanes
+            .get(lane)
+            .and_then(|queue| queue.first())
+            .map(|message| (message.time, message.id))
+            .unwrap_or((i64::MAX, i64::MAX))
+    });
+    lanes
+}
+
+#[cfg(test)]
+fn due_head(outbox: &Outbox, now: u64) -> Option<(i64, i64, i64)> {
+    let lane = due_lanes(outbox, now).into_iter().next()?;
+    let head = outbox.lanes.get(&lane)?.first()?;
+    Some((lane, head.chat_id?, head.id))
+}
+
+fn head_pause_secs(err: &str) -> u64 {
+    retry_after(err).unwrap_or(1).max(1)
+}
+
+fn hold_head(outbox: &mut Outbox, lane: i64, err: &str, now: u64) -> u32 {
+    let tries = outbox.tries.entry(lane).or_insert(0);
+    *tries = tries.saturating_add(1);
+    let attempt = ((*tries - 1) % PHOTO_DOWNLOAD_TRIES) + 1;
+    outbox
+        .wait_until
+        .insert(lane, now.saturating_add(head_pause_secs(err)));
+    attempt
+}
+
+fn pop_head(outbox: &mut Outbox, lane: i64, message_id: i64) {
+    let removed = if let Some(queue) = outbox.lanes.get_mut(&lane) {
+        if queue.first().is_some_and(|item| item.id == message_id) {
+            Some(queue.remove(0))
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+    if let Some(chat_id) = removed.and_then(|message| message.chat_id) {
+        outbox.history.remove(&(chat_id, message_id));
+    }
+    let empty = match outbox.lanes.get(&lane) {
+        Some(queue) => queue.is_empty(),
+        None => true,
+    };
+    outbox.tries.remove(&lane);
+    outbox.wait_until.remove(&lane);
+    if empty {
+        outbox.lanes.remove(&lane);
+    }
+}
+
+fn outbox_pending(outbox: &Outbox) -> bool {
+    outbox.lanes.values().any(|queue| !queue.is_empty())
+}
+
+fn outbox_delay(outbox: &Outbox, now: u64) -> Option<u64> {
+    let mut delay = None;
+    for (lane, queue) in &outbox.lanes {
+        if queue.is_empty() {
+            continue;
+        }
+        let ready_at = outbox.wait_until.get(lane).copied().unwrap_or(now);
+        if ready_at <= now {
+            return Some(0);
+        }
+        let wait = ready_at.saturating_sub(now);
+        delay = Some(delay.map(|item: u64| item.min(wait)).unwrap_or(wait));
+    }
+    delay
+}
+
+fn outbox_has_older(outbox: &Outbox, mode: Mode, message: &Message) -> bool {
+    let Some(chat_id) = message.chat_id else {
+        return false;
+    };
+    let lane = outbox_lane(mode, chat_id);
+    let Some(queue) = outbox.lanes.get(&lane) else {
+        return false;
+    };
+    let rank = (message.time, message.id);
+    queue
+        .iter()
+        .any(|item| item.chat_id == Some(chat_id) && (item.time, item.id) < rank)
+}
+
+fn mark_seen_ready(
+    outbox: &Outbox,
+    mode: Mode,
+    seen: &mut HashMap<i64, Cursor>,
+    store: &Store,
+    message: &Message,
+) -> bool {
+    if outbox_has_older(outbox, mode, message) {
+        return false;
+    }
+    mark_seen(seen, store, message);
+    true
+}
+
+async fn flush_outbox(
     config: &Config,
     http: &mut Http,
     client: &mut Client,
@@ -1349,34 +1517,63 @@ async fn flush_pending_media(
     topics: &mut HashMap<String, Topic>,
     me: Option<i64>,
     seen: &mut HashMap<i64, Cursor>,
-    pending: &mut Vec<Message>,
+    outbox: &mut Outbox,
 ) -> usize {
-    if pending.is_empty() {
-        return 0;
-    }
-    let batch = std::mem::take(pending);
     let mut sent = 0usize;
-    for message in batch {
-        if !is_unseen(&message, cursor_of(seen, message.chat_id)) {
-            continue;
+    loop {
+        let now = unix_secs();
+        let lanes = due_lanes(outbox, now);
+        if lanes.is_empty() {
+            break;
         }
-        match forward_max(
-            config, http, client, map, links, receipts, topics, &message, me, false,
-        )
-        .await
-        {
-            Ok(()) => {
-                mark_seen(seen, &config.store, &message);
-                sent += 1;
+        let mut progressed = false;
+        for lane in lanes {
+            let Some(head) = outbox
+                .lanes
+                .get(&lane)
+                .and_then(|queue| queue.first())
+                .cloned()
+            else {
+                continue;
+            };
+            let Some(chat_id) = head.chat_id else {
+                pop_head(outbox, lane, head.id);
+                progressed = true;
+                continue;
+            };
+            let history = outbox
+                .history
+                .get(&(chat_id, head.id))
+                .copied()
+                .unwrap_or(false);
+            match forward_max(
+                config, http, client, map, links, receipts, topics, &head, me, history,
+            )
+            .await
+            {
+                Ok(()) => {
+                    pop_head(outbox, lane, head.id);
+                    mark_seen(seen, &config.store, &head);
+                    sent += 1;
+                    progressed = true;
+                }
+                Err(err) => {
+                    let attempt = hold_head(outbox, lane, &err, unix_secs());
+                    eprintln!("bridge: send failed ({attempt}/{PHOTO_DOWNLOAD_TRIES}): {err}");
+                    if !media_deferred(&err) && outbox.tries.get(&lane) == Some(&1) {
+                        eprintln!("bridge: telegram send failed");
+                        record_error("telegram", &err);
+                    }
+                    if !media_deferred(&err) && attempt == 1 {
+                        if let Ok(fresh) = telegram_http().await {
+                            *http = fresh;
+                        }
+                    }
+                }
             }
-            Err(err) if media_deferred(&err) => {
-                eprintln!("bridge: {err}; keeping deferred media");
-                note_pending_media(pending, &message);
-            }
-            Err(err) => {
-                eprintln!("bridge: deferred media send failed: {err}");
-                note_pending_media(pending, &message);
-            }
+        }
+        if !progressed {
+            break;
         }
     }
     sent
@@ -1393,7 +1590,7 @@ async fn catch_up(
     me: Option<i64>,
     seen: &mut HashMap<i64, Cursor>,
     echoes: &mut HashSet<i64>,
-    pending_media: &mut Vec<Message>,
+    outbox: &mut Outbox,
 ) -> Result<usize, String> {
     let mut chats = client.chat_ids().await.map_err(|err| err.to_string())?;
     for chat_id in seen.keys().copied() {
@@ -1402,8 +1599,7 @@ async fn catch_up(
         }
     }
     chats.sort_unstable();
-    let mut forwarded = 0usize;
-    for chat_id in chats {
+    'chats: for chat_id in chats {
         beat();
         let cursor = seen.get(&chat_id).copied();
         let mut from = unix_ms();
@@ -1414,7 +1610,7 @@ async fn catch_up(
                 Err(err) => {
                     eprintln!("bridge: history read failed for chat {chat_id}: {err}");
                     if err.to_string().contains("too.many.requests") {
-                        return Ok(forwarded);
+                        break 'chats;
                     }
                     break;
                 }
@@ -1442,36 +1638,23 @@ async fn catch_up(
             from = oldest;
         }
         for message in take_missed(missed, seen.get(&chat_id).copied()) {
-            if echoes.remove(&message.id) {
-                mark_seen(seen, &config.store, &message);
+            if echoes.contains(&message.id) {
+                if mark_seen_ready(outbox, config.mode, seen, &config.store, &message) {
+                    echoes.remove(&message.id);
+                }
                 continue;
             }
             if !forward_message(&message, me) || skipped_status(&message) {
-                mark_seen(seen, &config.store, &message);
+                mark_seen_ready(outbox, config.mode, seen, &config.store, &message);
                 continue;
             }
-            if let Err(err) = forward_max(
-                config, http, client, map, links, receipts, topics, &message, me, false,
-            )
-            .await
-            {
-                if media_deferred(&err) {
-                    eprintln!("bridge: {err}; will retry when MAX is live");
-                    note_pending_media(pending_media, &message);
-                    continue;
-                }
-                eprintln!("bridge: telegram send failed");
-                record_error("telegram", &err);
-                if let Ok(fresh) = telegram_http().await {
-                    *http = fresh;
-                }
-                break;
-            }
-            mark_seen(seen, &config.store, &message);
-            forwarded += 1;
+            enqueue_outbox(outbox, config.mode, message, false);
         }
     }
-    Ok(forwarded)
+    Ok(flush_outbox(
+        config, http, client, map, links, receipts, topics, me, seen, outbox,
+    )
+    .await)
 }
 
 fn forward_message(message: &Message, me: Option<i64>) -> bool {
@@ -3603,20 +3786,25 @@ fn control_line(control: &max_client::ControlAttach) -> String {
     }
 }
 
-fn earliest_linked<'a>(messages: &'a [Message], links: &Links) -> Option<&'a Message> {
-    messages
-        .iter()
-        .filter(|message| links.max.contains_key(&message.id))
-        .min_by_key(|message| (message.time, message.id))
-}
-
 fn needs_topic_rebuild(messages: &[Message], links: &Links) -> bool {
-    let Some(earliest) = earliest_linked(messages, links) else {
+    let mut newest_linked: Option<(i64, i64)> = None;
+    for message in messages {
+        if !links.max.contains_key(&message.id) {
+            continue;
+        }
+        let rank = (message.time, message.id);
+        newest_linked = Some(match newest_linked {
+            Some(best) if rank > best => rank,
+            Some(best) => best,
+            None => rank,
+        });
+    }
+    let Some(newest_linked) = newest_linked else {
         return false;
     };
-    messages
-        .iter()
-        .any(|message| (message.time, message.id) < (earliest.time, earliest.id))
+    messages.iter().any(|message| {
+        !links.max.contains_key(&message.id) && (message.time, message.id) < newest_linked
+    })
 }
 
 fn drop_chat_links(links: &mut Links, messages: &[Message]) {
@@ -3633,6 +3821,7 @@ fn retry_after(err: &str) -> Option<u64> {
     rest.split_whitespace().next()?.parse().ok()
 }
 
+#[cfg(test)]
 fn history_should_retry(err: &str) -> bool {
     media_deferred(err) || retry_after(err).is_some()
 }
@@ -3849,6 +4038,7 @@ async fn load_topic_history(
     receipts: &mut Receipts,
     topics: &mut HashMap<String, Topic>,
     seen: &mut HashMap<i64, Cursor>,
+    outbox: &mut Outbox,
     me: Option<i64>,
     tg_user: i64,
     chat_id: i64,
@@ -3872,7 +4062,7 @@ async fn load_topic_history(
             rewrite = true;
         }
     }
-    let mut wrote = 0u32;
+    let mut owned = chat_queued(outbox, config.mode, chat_id);
     for message in &history {
         beat();
         if !rewrite && links.max.contains_key(&message.id) {
@@ -3880,40 +4070,39 @@ async fn load_topic_history(
         }
         let mut outgoing = message.clone();
         outgoing.text = history_body(message);
-        let mut sent = false;
-        for attempt in 0..3 {
-            match forward_max(
-                config, http, client, map, links, receipts, topics, &outgoing, me, true,
-            )
-            .await
-            {
-                Ok(()) => {
-                    sent = true;
-                    break;
-                }
-                Err(err) => {
-                    if history_should_retry(&err) && attempt < 2 {
-                        let wait = retry_after(&err).unwrap_or(2).max(1);
-                        tokio::time::sleep(Duration::from_secs(wait)).await;
-                        continue;
-                    }
-                    eprintln!("bridge: history send failed: {err}");
-                    if let Ok(fresh) = telegram_http().await {
-                        *http = fresh;
-                    }
-                    break;
-                }
-            }
-        }
-        if sent {
-            wrote += 1;
-            mark_seen(seen, &config.store, message);
+        enqueue_outbox(outbox, config.mode, outgoing, true);
+        let queued = chat_queued(outbox, config.mode, chat_id);
+        if queued > owned {
+            owned = queued;
         }
     }
+    flush_outbox(
+        config, http, client, map, links, receipts, topics, me, seen, outbox,
+    )
+    .await;
+    let left = chat_queued(outbox, config.mode, chat_id);
+    let wrote = owned.saturating_sub(left);
     if wrote > 0 {
         eprintln!("bridge: history wrote {wrote} messages for chat {chat_id}");
     }
+    if left > 0 {
+        eprintln!("bridge: history is waiting on an older message in chat {chat_id}");
+    }
     Ok(())
+}
+
+fn chat_queued(outbox: &Outbox, mode: Mode, chat_id: i64) -> usize {
+    let lane = outbox_lane(mode, chat_id);
+    outbox
+        .lanes
+        .get(&lane)
+        .map(|queue| {
+            queue
+                .iter()
+                .filter(|message| message.chat_id == Some(chat_id))
+                .count()
+        })
+        .unwrap_or(0)
 }
 
 fn history_chat_for_thread(
@@ -3972,6 +4161,7 @@ async fn load_all_history(
     receipts: &mut Receipts,
     topics: &mut HashMap<String, Topic>,
     seen: &mut HashMap<i64, Cursor>,
+    outbox: &mut Outbox,
     me: Option<i64>,
     tg_user: i64,
 ) -> Result<(), String> {
@@ -4007,7 +4197,8 @@ async fn load_all_history(
             continue;
         }
         if let Err(err) = load_topic_history(
-            config, http, client, map, links, receipts, topics, seen, me, tg_user, chat_id, fresh,
+            config, http, client, map, links, receipts, topics, seen, outbox, me, tg_user, chat_id,
+            fresh,
         )
         .await
         {
@@ -4073,6 +4264,7 @@ async fn run_history(
     receipts: &mut Receipts,
     topics: &mut HashMap<String, Topic>,
     seen: &mut HashMap<i64, Cursor>,
+    outbox: &mut Outbox,
     me: Option<i64>,
     tg_user: i64,
     status_thread: Option<i64>,
@@ -4131,7 +4323,8 @@ async fn run_history(
         };
         post_status(http, config, tg_user, thread_id, loading).await;
         if let Err(err) = load_topic_history(
-            config, http, client, map, links, receipts, topics, seen, me, tg_user, chat_id, fresh,
+            config, http, client, map, links, receipts, topics, seen, outbox, me, tg_user, chat_id,
+            fresh,
         )
         .await
         {
@@ -4142,7 +4335,7 @@ async fn run_history(
     }
     post_status(http, config, tg_user, None, text::HISTORY_LOADING).await;
     load_all_history(
-        config, http, client, map, links, receipts, topics, seen, me, tg_user,
+        config, http, client, map, links, receipts, topics, seen, outbox, me, tg_user,
     )
     .await?;
     post_status(http, config, tg_user, None, text::HISTORY_DONE).await;
@@ -4164,6 +4357,7 @@ async fn handle_update(
     me: &mut Option<i64>,
     panels: &mut HashMap<i64, i64>,
     logout_asks: &mut HashMap<i64, i64>,
+    outbox: &mut Outbox,
     update: &Update,
 ) -> Result<(), String> {
     if let Some(reaction) = &update.reaction {
@@ -4257,6 +4451,7 @@ async fn handle_update(
             receipts,
             topics,
             seen,
+            outbox,
             *me,
             user_id,
             status_thread,
@@ -4326,6 +4521,7 @@ async fn handle_update(
             receipts,
             topics,
             seen,
+            outbox,
             *me,
             from,
             status_thread,
@@ -4720,7 +4916,7 @@ async fn telegram_http() -> Result<Http, String> {
     Http::builder()
         .resolve(TELEGRAM_HOST, addr)
         .connect_timeout(Duration::from_secs(TELEGRAM_CONNECT_SECS))
-        .timeout(Duration::from_secs(60))
+        .timeout(Duration::from_secs(TELEGRAM_CALL_SECS))
         .tcp_keepalive(Duration::from_secs(15))
         // A reused socket is reported as connection reset (os error 10054).
         .pool_max_idle_per_host(0)
@@ -4764,10 +4960,12 @@ async fn poll_telegram(http: &Http, token: &str, offset: i64) -> Result<Vec<Upda
     let url = format!("https://api.telegram.org/bot{token}/getUpdates");
     let allowed = serde_json::to_string(&["message", "callback_query", "message_reaction"])
         .unwrap_or_else(|_| "[]".into());
+    let timeout = TELEGRAM_POLL_SECS.to_string();
     let response = http
         .get(url)
+        .timeout(Duration::from_secs(TELEGRAM_POLL_LIMIT_SECS))
         .query(&[
-            ("timeout", "25"),
+            ("timeout", timeout.as_str()),
             ("offset", &offset.to_string()),
             ("allowed_updates", &allowed),
         ])
@@ -5814,6 +6012,9 @@ mod tests {
         assert!(!stalled(None));
         assert!(!stalled(Some(STALL_AFTER_SECS)));
         assert!(stalled(Some(STALL_AFTER_SECS + 1)));
+        assert!(TELEGRAM_POLL_SECS > 0);
+        assert!(TELEGRAM_POLL_LIMIT_SECS > TELEGRAM_POLL_SECS);
+        assert!(TELEGRAM_CALL_SECS < TELEGRAM_POLL_LIMIT_SECS);
         assert!(parse_mode("Forum").is_err());
     }
 
@@ -6096,10 +6297,7 @@ mod tests {
                 "привет",
                 "13.11.26 15:42:28"
             ),
-            format!(
-                "{}\n\nпривет",
-                stamp_line("Маня Н", "13.11.26 15:42:28")
-            )
+            format!("{}\n\nпривет", stamp_line("Маня Н", "13.11.26 15:42:28"))
         );
     }
 
@@ -6352,6 +6550,108 @@ mod tests {
         drop_chat_links(&mut links, &[sample(20, 80)]);
         assert!(links.max.is_empty());
         assert!(links.tg.is_empty());
+        remember_link(&mut links, 1, 10);
+        remember_link(&mut links, 3, 30);
+        assert!(needs_topic_rebuild(
+            &[sample(10, 50), sample(20, 70), sample(30, 90)],
+            &links
+        ));
+        remember_link(&mut links, 2, 20);
+        assert!(!needs_topic_rebuild(
+            &[
+                sample(10, 50),
+                sample(20, 70),
+                sample(30, 90),
+                sample(40, 100)
+            ],
+            &links
+        ));
+    }
+
+    #[test]
+    fn outbox_sends_in_time_order_and_retries_the_head() {
+        let mut outbox = Outbox::default();
+        enqueue_outbox(&mut outbox, Mode::Thread, sample(2, 30), false);
+        enqueue_outbox(&mut outbox, Mode::Thread, sample(1, 10), false);
+        enqueue_outbox(&mut outbox, Mode::Thread, sample(3, 20), false);
+        let mut sent = Vec::new();
+        while let Some((lane, _, id)) = due_head(&outbox, 0) {
+            sent.push(id);
+            pop_head(&mut outbox, lane, id);
+        }
+        assert_eq!(sent, vec![1, 3, 2]);
+
+        let mut older = sample(2, 15);
+        older.media.push(Media::Photo {
+            url: "https://example.test/a.jpg".into(),
+        });
+        let newer = sample(4, 40);
+        let mut held = Outbox::default();
+        enqueue_outbox(&mut held, Mode::Thread, newer, false);
+        enqueue_outbox(&mut held, Mode::Thread, older, false);
+        assert!(outbox_has_older(&held, Mode::Thread, &sample(4, 40)));
+        assert!(!outbox_has_older(&held, Mode::Thread, &sample(2, 15)));
+        let mut now = 1_000u64;
+        let mut tries = Vec::new();
+        for _ in 0..8 {
+            let Some((lane, _, id)) = due_head(&held, now) else {
+                let delay = outbox_delay(&held, now).unwrap();
+                assert!(delay >= 1);
+                now += delay;
+                continue;
+            };
+            tries.push(id);
+            if tries.iter().filter(|item| **item == 2).count() <= 3 {
+                let attempt = hold_head(&mut held, lane, "send failed", now);
+                let seen = tries.iter().filter(|item| **item == 2).count() as u32;
+                assert_eq!(attempt, ((seen - 1) % PHOTO_DOWNLOAD_TRIES) + 1);
+            } else {
+                break;
+            }
+        }
+        assert_eq!(tries, vec![2, 2, 2, 2]);
+        assert_eq!(head_pause_secs("retry after 10"), 10);
+        assert_eq!(head_pause_secs("send failed"), 1);
+        let (lane, _, _) = due_head(&held, now).unwrap();
+        hold_head(&mut held, lane, "retry after 10", now);
+        assert_eq!(held.wait_until.get(&lane).copied(), Some(now + 10));
+        assert!(due_head(&held, now).is_none());
+        assert_eq!(due_head(&held, now + 10).unwrap().2, 2);
+    }
+
+    #[test]
+    fn outbox_keeps_other_chats_moving() {
+        let mut outbox = Outbox::default();
+        let mut first = sample(1, 10);
+        first.chat_id = Some(1);
+        let mut second = sample(2, 20);
+        second.chat_id = Some(1);
+        let mut other = sample(3, 15);
+        other.chat_id = Some(2);
+        enqueue_outbox(&mut outbox, Mode::Thread, second, false);
+        enqueue_outbox(&mut outbox, Mode::Thread, first, false);
+        enqueue_outbox(&mut outbox, Mode::Thread, other, false);
+        let (lane, _, id) = due_head(&outbox, 50).unwrap();
+        assert_eq!(id, 1);
+        hold_head(&mut outbox, lane, "send failed", 50);
+        let (_, chat, id) = due_head(&outbox, 50).unwrap();
+        assert_eq!(chat, 2);
+        assert_eq!(id, 3);
+
+        let mut shared = Outbox::default();
+        let mut late = sample(2, 40);
+        late.chat_id = Some(1);
+        let mut early = sample(1, 10);
+        early.chat_id = Some(2);
+        enqueue_outbox(&mut shared, Mode::Chat, late, false);
+        enqueue_outbox(&mut shared, Mode::Chat, early, false);
+        assert_eq!(shared.lanes.len(), 1);
+        let mut ids = Vec::new();
+        while let Some((lane, _, id)) = due_head(&shared, 0) {
+            ids.push(id);
+            pop_head(&mut shared, lane, id);
+        }
+        assert_eq!(ids, vec![1, 2]);
     }
 
     #[test]
