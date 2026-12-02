@@ -128,6 +128,7 @@ fn telegram_age() -> Option<u64> {
 
 fn expect_max(on: bool) {
     MAX_EXPECTED.store(on, Ordering::Relaxed);
+    winrunner_events::set_max_expected(on);
     if on {
         max_beat();
     }
@@ -337,6 +338,7 @@ fn stop_telegram() {
 fn record_error(source: &str, detail: &str) {
     let line = error_line(&error_stamp(unix_secs()), source, detail);
     ERRORS.fetch_add(1, Ordering::Relaxed);
+    winrunner_events::note_error();
     let mut slot = ERROR_LOG.lock().unwrap_or_else(|err| err.into_inner());
     if slot.is_none() {
         let path = var_dir().join("errors.log");
@@ -1052,11 +1054,21 @@ async fn run(config: Config) -> Result<(), String> {
     let mut logout_asks = HashMap::new();
     sync_controls(&http, &config, link, &mut panels).await;
     bridge_note!("listening");
+    winrunner_events::emit_flow(
+        "max.poll.start",
+        winrunner_events::FlowDirection::Internal,
+        "Bridge listeners active",
+        None,
+        winrunner_events::FlowStatus::Ok,
+        None,
+    );
     let mut me: Option<i64> = None;
     let mut echoes = HashSet::<i64>::new();
     let mut outbox = Outbox::default();
     loop {
         beat();
+        refresh_winrunner_workers();
+        refresh_winrunner_outbox_lag(&outbox);
         if client.is_none() && config.store.read_session().ok().flatten().is_some() {
             bridge_note!("MAX client stopped; starting again");
             tokio::time::sleep(Duration::from_secs(2)).await;
@@ -1305,6 +1317,18 @@ async fn run(config: Config) -> Result<(), String> {
                     if !forward_message(&message, me) || skipped_status(&message) {
                         mark_seen_ready(&outbox, config.mode, &mut seen, &config.store, &message);
                         continue;
+                    }
+                    if let Some(chat_id) = message.chat_id {
+                        let correlation_id =
+                            winrunner_events::correlation_id(chat_id, message.id);
+                        winrunner_events::emit_flow(
+                            "max.message.received",
+                            winrunner_events::FlowDirection::In,
+                            &format!("MAX message chat={chat_id}"),
+                            Some(&correlation_id),
+                            winrunner_events::FlowStatus::Ok,
+                            None,
+                        );
                     }
                     enqueue_outbox(&mut outbox, config.mode, message, false);
                     flush_outbox(
@@ -1701,6 +1725,32 @@ fn outbox_pending(outbox: &Outbox) -> bool {
     outbox.lanes.values().any(|queue| !queue.is_empty())
 }
 
+fn refresh_winrunner_outbox_lag(outbox: &Outbox) {
+    let now = unix_secs();
+    let mut oldest = None::<u64>;
+    for queue in outbox.lanes.values() {
+        for message in queue {
+            let Some(secs) = max_message_unix_secs(message.time) else {
+                continue;
+            };
+            oldest = Some(oldest.map(|current| current.min(secs)).unwrap_or(secs));
+        }
+    }
+    let lag = oldest
+        .map(|stamp| now.saturating_sub(stamp))
+        .unwrap_or(0);
+    winrunner_events::set_outbox_lag_secs(lag);
+}
+
+fn max_message_unix_secs(unix_ms: i64) -> Option<u64> {
+    let secs = unix_seconds(unix_ms)?;
+    (secs >= 0).then_some(secs as u64)
+}
+
+fn refresh_winrunner_workers() {
+    winrunner_events::set_worker_ages(max_beat_age(), telegram_age());
+}
+
 fn outbox_delay(outbox: &Outbox, now: u64) -> Option<u64> {
     let mut delay = None;
     for (lane, queue) in &outbox.lanes {
@@ -1790,12 +1840,30 @@ async fn flush_outbox(
             .await
             {
                 Ok(()) => {
+                    if let Some(chat_id) = head.chat_id {
+                        let correlation_id =
+                            winrunner_events::correlation_id(chat_id, head.id);
+                        winrunner_events::emit_flow(
+                            "max.ack",
+                            winrunner_events::FlowDirection::Out,
+                            "MAX message handled",
+                            Some(&correlation_id),
+                            winrunner_events::FlowStatus::Ok,
+                            None,
+                        );
+                    }
+                    winrunner_events::note_message_forwarded();
+                    winrunner_events::flow_clear();
                     pop_head(outbox, lane, head.id);
                     mark_seen(seen, &config.store, &head);
                     sent += 1;
                     progressed = true;
                 }
                 Err(err) => {
+                    if err.starts_with("media deferred:") {
+                        winrunner_events::flow_telegram_send_failed(&err);
+                    }
+                    winrunner_events::flow_clear();
                     let attempt = hold_head(outbox, lane, &err, unix_secs());
                     bridge_note!("send failed ({attempt}/{PHOTO_DOWNLOAD_TRIES}): {err}");
                     if !media_deferred(&err) && outbox.tries.get(&lane) == Some(&1) {
@@ -2027,6 +2095,31 @@ async fn forward_max(
     let Some(chat_id) = message.chat_id else {
         return Ok(());
     };
+    let correlation_id = winrunner_events::flow_begin(chat_id, message.id);
+    winrunner_events::emit_flow(
+        "max.message.parsed",
+        winrunner_events::FlowDirection::In,
+        &format!("Decoded MAX message id={}", message.id),
+        Some(&correlation_id),
+        winrunner_events::FlowStatus::Ok,
+        None,
+    );
+    let route_summary = format!(
+        "Route to {} Telegram chat(s), mode={}",
+        config.allowed.len(),
+        match config.mode {
+            Mode::Chat => "chat",
+            Mode::Thread => "thread",
+        }
+    );
+    winrunner_events::emit_flow(
+        "bridge.route",
+        winrunner_events::FlowDirection::Internal,
+        &route_summary,
+        Some(&correlation_id),
+        winrunner_events::FlowStatus::Ok,
+        None,
+    );
     let sender = lookup_name(client, message.sender).await;
     let face = client.chat_face(chat_id).await;
     let system = message.control.is_some();
@@ -2785,6 +2878,40 @@ async fn send_text(
     bold_prefix: &str,
     rich: Option<Value>,
 ) -> Result<i64, String> {
+    let track_flow = winrunner_events::active_correlation_id().is_some();
+    if track_flow {
+        winrunner_events::flow_telegram_send_start();
+    }
+    let result = send_text_inner(
+        http,
+        config,
+        tg_user,
+        thread_id,
+        reply_to,
+        text,
+        bold_prefix,
+        rich,
+    )
+    .await;
+    if track_flow {
+        match &result {
+            Ok(_) => winrunner_events::flow_telegram_send_done(),
+            Err(err) => winrunner_events::flow_telegram_send_failed(err),
+        }
+    }
+    result
+}
+
+async fn send_text_inner(
+    http: &mut Http,
+    config: &Config,
+    tg_user: i64,
+    thread_id: Option<i64>,
+    reply_to: Option<i64>,
+    text: &str,
+    bold_prefix: &str,
+    rich: Option<Value>,
+) -> Result<i64, String> {
     if let Some(rich) = rich.or_else(|| named_rich(bold_prefix, text)) {
         let mut body = json!({
             "chat_id": tg_user,
@@ -2866,6 +2993,62 @@ async fn set_reaction(
 }
 
 async fn send_media(
+    http: &mut Http,
+    config: &Config,
+    client: &mut Client,
+    map: &mut HashMap<i64, i64>,
+    links: &mut Links,
+    receipts: &mut Receipts,
+    topics: &mut HashMap<String, Topic>,
+    tg_user: i64,
+    max_chat: i64,
+    max_message: i64,
+    max_time: i64,
+    reply_to_max: Option<i64>,
+    label: &str,
+    caption: &str,
+    feed_caption: &str,
+    item: &Media,
+    bytes: &[u8],
+    history: bool,
+    bold_prefix: &str,
+) -> Result<(), String> {
+    let track_flow = winrunner_events::active_correlation_id().is_some();
+    if track_flow {
+        winrunner_events::flow_telegram_send_start();
+    }
+    let result = send_media_inner(
+        http,
+        config,
+        client,
+        map,
+        links,
+        receipts,
+        topics,
+        tg_user,
+        max_chat,
+        max_message,
+        max_time,
+        reply_to_max,
+        label,
+        caption,
+        feed_caption,
+        item,
+        bytes,
+        history,
+        bold_prefix,
+    )
+    .await;
+    if track_flow {
+        match &result {
+            Ok(()) => winrunner_events::flow_telegram_send_done(),
+            Err(err) => winrunner_events::flow_telegram_send_failed(err),
+        }
+    }
+    result
+}
+
+async fn send_media_inner(
     http: &mut Http,
     config: &Config,
     client: &mut Client,
