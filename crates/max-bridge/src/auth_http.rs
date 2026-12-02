@@ -15,6 +15,7 @@ use serde::Deserialize;
 use serde_json::{json, Value};
 use tokio::sync::{watch, Mutex};
 
+use crate::bridge_note;
 use crate::text;
 
 pub const AUTH_URL: &str = "http://127.0.0.1:8787";
@@ -29,7 +30,7 @@ async fn bind_auth() -> Result<tokio::net::TcpListener, String> {
             Err(err) => {
                 last = err.to_string();
                 if attempt == 0 {
-                    eprintln!("bridge: auth page is busy; waiting");
+                    bridge_note!("auth page is busy; waiting");
                 }
                 tokio::time::sleep(Duration::from_millis(250)).await;
             }
@@ -142,7 +143,7 @@ impl AuthHub {
             }
         });
         let listener = bind_auth().await?;
-        eprintln!("bridge: auth page at {AUTH_URL}");
+        bridge_note!("auth page at {AUTH_URL}");
         let app = Router::new()
             .route("/", get(page))
             .route("/auth/phone", post(phone))
@@ -164,7 +165,7 @@ impl AuthHub {
         }
         if inner.touched.elapsed() > AUTH_HOLD {
             inner.reset();
-            eprintln!("bridge: auth page timed out");
+            bridge_note!("auth page timed out");
             return;
         }
         let Some(auth) = inner.auth.as_mut() else {
@@ -172,7 +173,7 @@ impl AuthHub {
         };
         if let Err(err) = auth.ping().await {
             inner.reset();
-            eprintln!("bridge: auth socket closed: {err}");
+            bridge_note!("auth socket closed: {err}");
         }
     }
 
@@ -418,7 +419,7 @@ pub async fn listen_mini(
         .route("/contacts", get(mini_page).post(add_contact))
         .with_state(MiniHub { link });
     let app = Router::new().merge(auth_api).merge(pages);
-    eprintln!("bridge: mini app at {MINI_APP_URL}");
+    bridge_note!("mini app at {MINI_APP_URL}");
     axum_server::bind_rustls(SocketAddr::from(([127, 0, 0, 1], 8788)), config)
         .serve(app.into_make_service_with_connect_info::<SocketAddr>())
         .await

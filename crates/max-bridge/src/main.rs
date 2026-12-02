@@ -1,9 +1,11 @@
 mod auth_http;
 mod text;
+mod winrunner_events;
 
 use std::collections::{HashMap, HashSet};
 use std::env;
 use std::fs;
+use std::fs::OpenOptions;
 use std::io::{Read, Seek, SeekFrom, Write};
 use std::net::{Ipv4Addr, SocketAddr};
 use std::panic::{self, AssertUnwindSafe};
@@ -18,6 +20,7 @@ use max_client::{
     ChatFace, Client, ContactErrorKind, Cursor, Event, InReceipt, Links, Media, Message,
     OutReceipt, PendingMark, ReceiptStatus, Receipts, SessionLink, SpecialAttach, Store, Topic,
 };
+use fs2::FileExt;
 use reqwest::multipart::{Form, Part};
 use reqwest::Client as Http;
 use serde::Deserialize;
@@ -36,9 +39,12 @@ static ERRORS_TOLD: AtomicU64 = AtomicU64::new(0);
 static ALERT_CONSOLE: AtomicU64 = AtomicU64::new(0);
 static MAX_EXPECTED: AtomicBool = AtomicBool::new(false);
 static ERROR_LOG: Mutex<Option<std::fs::File>> = Mutex::new(None);
+static BRIDGE_LOG: Mutex<Option<std::fs::File>> = Mutex::new(None);
 static UNTYPED_LOG: Mutex<Option<std::fs::File>> = Mutex::new(None);
 static TELEGRAM_ABORT: Mutex<Option<tokio::task::AbortHandle>> = Mutex::new(None);
+static TELEGRAM_SUPERVISOR: Mutex<Option<tokio::task::AbortHandle>> = Mutex::new(None);
 static MAX_ABORT: Mutex<Option<tokio::task::AbortHandle>> = Mutex::new(None);
+static TELEGRAM_409_LOGGED: AtomicU64 = AtomicU64::new(0);
 const MAX_MEDIA_BYTES: usize = 20 * 1024 * 1024;
 const PHOTO_DOWNLOAD_TRIES: u32 = 3;
 // Chat mode copies every MAX chat into one Telegram chat, so those messages share one lane.
@@ -60,20 +66,35 @@ const REACT_SENT: &str = "⚡";
 const REACT_ARRIVED: &str = "👍";
 const REACT_READ: &str = "👀";
 
+struct BridgeInstance {
+    _lock: std::fs::File,
+}
+
 fn main() {
+    winrunner_events::init();
+    let _instance = match hold_bridge_instance() {
+        Ok(instance) => instance,
+        Err(err) => {
+            bridge_stderr_only(&format!("{err}"));
+            std::process::exit(1);
+        }
+    };
+    if let Err(err) = prepare_bridge_logs() {
+        bridge_stderr_only(&format!("log setup failed: {err}"));
+    }
     let mut pause = Duration::from_secs(2);
     loop {
         let config = match Config::load() {
             Ok(config) => config,
             Err(err) => {
-                eprintln!("bridge: {err}");
+                bridge_log_line(&err);
                 std::process::exit(1);
             }
         };
         match guard(config) {
             Ok(()) => break,
             Err(reason) => {
-                eprintln!("bridge: {reason}; restarting");
+                bridge_log_line(&format!("{reason}; restarting in {}s", pause.as_secs()));
                 thread::sleep(pause);
                 pause = (pause * 2).min(Duration::from_secs(30));
             }
@@ -113,7 +134,9 @@ fn expect_max(on: bool) {
 }
 
 fn console_error(text: &str) {
-    eprintln!(": E-R-R-O-R {text}");
+    let line = format!(": E-R-R-O-R {text}");
+    eprintln!("{line}");
+    winrunner_events::emit("error", "bridge", &line);
 }
 
 fn console_alert(text: &str) {
@@ -166,6 +189,151 @@ fn civil_date(mut days: i64) -> (i64, u32, u32) {
     (year, month, day)
 }
 
+#[macro_export]
+macro_rules! bridge_note {
+    ($($arg:tt)*) => {
+        $crate::bridge_log_line(&format!($($arg)*))
+    };
+}
+
+pub fn bridge_log_line(detail: &str) {
+    let line = format!("bridge: {detail}");
+    {
+        let mut stderr = std::io::stderr().lock();
+        let _ = writeln!(stderr, "{line}");
+        let _ = stderr.flush();
+    }
+    winrunner_events::emit("info", "bridge", &line);
+    let mut slot = BRIDGE_LOG.lock().unwrap_or_else(|err| err.into_inner());
+    if slot.is_none() {
+        let path = bridge_log_path();
+        if let Some(parent) = path.parent() {
+            let _ = fs::create_dir_all(parent);
+        }
+        match OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(&path)
+        {
+            Ok(file) => *slot = Some(file),
+            Err(_) => return,
+        }
+    }
+    if let Some(file) = slot.as_mut() {
+        let _ = writeln!(file, "{line}");
+        let _ = file.flush();
+    }
+}
+
+fn bridge_stderr_only(detail: &str) {
+    let line = format!("bridge: {detail}");
+    let mut stderr = std::io::stderr().lock();
+    let _ = writeln!(stderr, "{line}");
+    let _ = stderr.flush();
+    winrunner_events::emit("info", "bridge", &line);
+}
+
+fn should_log_pause(context: &str, err: Option<&str>, secs: u64) -> bool {
+    secs >= 2
+        || context.contains("rate limit")
+        || context.contains("timeout")
+        || err.is_some_and(|text| {
+            let lower = text.to_ascii_lowercase();
+            lower.contains("timeout")
+                || lower.contains("timed out")
+                || lower.contains("retry after")
+                || lower.contains("429")
+                || lower.contains("502")
+                || lower.contains("504")
+                || lower.contains("409")
+        })
+}
+
+async fn bridge_sleep(context: &str, duration: Duration, err: Option<&str>) {
+    let secs = duration.as_secs().max(1);
+    if should_log_pause(context, err, secs) || duration >= Duration::from_secs(2) {
+        let detail = if let Some(err) = err {
+            format!("waiting {secs}s ({context}): {}", redact_telegram(err))
+        } else if duration >= Duration::from_secs(1) {
+            format!("waiting {secs}s: {context}")
+        } else {
+            format!("waiting {}ms: {context}", duration.as_millis())
+        };
+        bridge_log_line(&detail);
+    }
+    tokio::time::sleep(duration).await;
+}
+
+fn bridge_log_path() -> PathBuf {
+    env::var("BRIDGE_LOG_FILE")
+        .ok()
+        .filter(|value| !value.is_empty())
+        .map(PathBuf::from)
+        .unwrap_or_else(|| var_dir().join("bridge.log"))
+}
+
+fn env_flag(name: &str) -> bool {
+    match env::var(name) {
+        Ok(value) => matches!(value.as_str(), "1" | "true" | "TRUE" | "yes" | "YES"),
+        Err(_) => false,
+    }
+}
+
+fn prepare_bridge_logs() -> Result<(), String> {
+    let dir = var_dir();
+    fs::create_dir_all(&dir).map_err(|err| err.to_string())?;
+    if env_flag("BRIDGE_LOG_TRUNCATE") {
+        for name in ["bridge.log", "errors.log"] {
+            let path = dir.join(name);
+            if path.is_file() {
+                fs::write(&path, []).map_err(|err| err.to_string())?;
+            }
+        }
+        return Ok(());
+    }
+    for name in ["bridge.log", "errors.log"] {
+        let path = dir.join(name);
+        if !path.is_file() {
+            continue;
+        }
+        let prev = dir.join(format!("{name}.prev"));
+        let _ = fs::remove_file(&prev);
+        fs::rename(&path, &prev).map_err(|err| {
+            format!("cannot rotate {}: {err}", path.display())
+        })?;
+    }
+    Ok(())
+}
+
+fn record_telegram_poll_error(detail: &str) {
+    if detail.contains("409") {
+        let now = unix_secs();
+        let prev = TELEGRAM_409_LOGGED.load(Ordering::Relaxed);
+        if now.saturating_sub(prev) < 60 {
+            return;
+        }
+        TELEGRAM_409_LOGGED.store(now, Ordering::Relaxed);
+    }
+    record_error("telegram", detail);
+}
+
+fn stop_telegram() {
+    if let Some(handle) = TELEGRAM_ABORT
+        .lock()
+        .unwrap_or_else(|err| err.into_inner())
+        .take()
+    {
+        handle.abort();
+    }
+    if let Some(handle) = TELEGRAM_SUPERVISOR
+        .lock()
+        .unwrap_or_else(|err| err.into_inner())
+        .take()
+    {
+        handle.abort();
+    }
+}
+
 fn record_error(source: &str, detail: &str) {
     let line = error_line(&error_stamp(unix_secs()), source, detail);
     ERRORS.fetch_add(1, Ordering::Relaxed);
@@ -188,6 +356,7 @@ fn record_error(source: &str, detail: &str) {
         let _ = writeln!(file, "{line}");
         let _ = file.flush();
     }
+    winrunner_events::emit("error", source, &line);
 }
 
 fn record_untyped(chat_id: i64, message_id: i64, raw: &Value) {
@@ -202,7 +371,7 @@ fn record_untyped(chat_id: i64, message_id: i64, raw: &Value) {
         {
             Ok(file) => *slot = Some(file),
             Err(err) => {
-                eprintln!("bridge: untyped log is not writable: {err}");
+                bridge_log_line(&format!("untyped log is not writable: {err}"));
                 return;
             }
         }
@@ -384,6 +553,65 @@ fn var_dir() -> PathBuf {
     PathBuf::from("var")
 }
 
+fn instance_lock_path() -> PathBuf {
+    #[cfg(windows)]
+    {
+        if let Ok(dir) = env::var("LOCALAPPDATA") {
+            if !dir.is_empty() {
+                return PathBuf::from(dir).join("max-bridge").join("bridge.lock");
+            }
+        }
+    }
+    #[cfg(not(windows))]
+    {
+        if let Ok(dir) = env::var("XDG_RUNTIME_DIR") {
+            if !dir.is_empty() {
+                return PathBuf::from(dir).join("max-bridge.lock");
+            }
+        }
+        if let Ok(dir) = env::var("TMPDIR").or_else(|_| env::var("TEMP")) {
+            if !dir.is_empty() {
+                return PathBuf::from(dir).join("max-bridge.lock");
+            }
+        }
+    }
+    var_dir().join("bridge.lock")
+}
+
+fn hold_bridge_instance() -> Result<BridgeInstance, String> {
+    let path = instance_lock_path();
+    if let Some(dir) = path.parent() {
+        fs::create_dir_all(dir).map_err(|err| err.to_string())?;
+    }
+    let file = OpenOptions::new()
+        .create(true)
+        .read(true)
+        .write(true)
+        .open(&path)
+        .map_err(|err| format!("cannot open {}: {err}", path.display()))?;
+    file.try_lock_exclusive()
+        .map_err(|err| instance_lock_err(&path, err))?;
+    let _ = file.set_len(0);
+    let _ = writeln!(&file, "{}", std::process::id());
+    let _ = file.sync_all();
+    Ok(BridgeInstance { _lock: file })
+}
+
+fn instance_lock_err(path: &std::path::Path, err: std::io::Error) -> String {
+    if instance_lock_busy(&err) {
+        "another bridge is already running on this computer".to_owned()
+    } else {
+        format!("cannot lock {}: {err}", path.display())
+    }
+}
+
+fn instance_lock_busy(err: &std::io::Error) -> bool {
+    err.kind() == std::io::ErrorKind::WouldBlock
+        || err
+            .raw_os_error()
+            .is_some_and(|code| code == 33 || code == 11)
+}
+
 fn workspace_root() -> Option<PathBuf> {
     let mut dir = env::current_exe().ok()?;
     dir.pop();
@@ -475,7 +703,7 @@ async fn refuse_history(
     tg_user: i64,
     status_thread: Option<i64>,
 ) {
-    eprintln!("bridge: history refused while MAX is {link:?}");
+    bridge_note!("history refused while MAX is {link:?}");
     sync_controls(http, config, link, panels).await;
     post_status(
         http,
@@ -606,7 +834,7 @@ async fn sync_controls(
         )
         .await
         {
-            eprintln!("bridge: {err}");
+            bridge_note!("{err}");
         }
         if let Some(message_id) = panels.get(user_id).copied() {
             match telegram(
@@ -623,7 +851,7 @@ async fn sync_controls(
             .await
             {
                 Ok(_) => continue,
-                Err(err) => eprintln!("bridge: {err}"),
+                Err(err) => bridge_note!("{err}"),
             }
         }
         match telegram(
@@ -643,7 +871,7 @@ async fn sync_controls(
                     panels.insert(*user_id, message_id);
                 }
             }
-            Err(err) => eprintln!("bridge: {err}"),
+            Err(err) => bridge_note!("{err}"),
         }
     }
 }
@@ -775,8 +1003,8 @@ async fn run(config: Config) -> Result<(), String> {
     let mut offset = config.store.load_offset();
     let mut seen = config.store.load_seen();
     let mut ready_count = 0u32;
-    eprintln!(
-        "bridge: mode is {}",
+    bridge_note!(
+        "mode is {}",
         match config.mode {
             Mode::Chat => "Chat",
             Mode::Thread => "Thread",
@@ -787,7 +1015,7 @@ async fn run(config: Config) -> Result<(), String> {
     let auth_page = auth.clone();
     tokio::spawn(async move {
         if let Err(err) = auth_page.listen().await {
-            eprintln!("bridge: auth page failed: {err}");
+            bridge_note!("auth page failed: {err}");
         }
     });
     let (session_link, contacts_link) = watch::channel(None::<SessionLink>);
@@ -795,7 +1023,7 @@ async fn run(config: Config) -> Result<(), String> {
     let mini_auth = auth.clone();
     tokio::spawn(async move {
         if let Err(err) = auth_http::listen_mini(mini_auth, contacts_link, contacts_dir).await {
-            eprintln!("bridge: mini app failed: {err}");
+            bridge_note!("mini app failed: {err}");
         }
     });
     let mut http = telegram_http().await?;
@@ -817,20 +1045,20 @@ async fn run(config: Config) -> Result<(), String> {
                 set_client(&mut client, &session_link, Some(started));
                 link = LinkState::Connecting;
             }
-            Err(err) => eprintln!("bridge: {err}"),
+            Err(err) => bridge_note!("{err}"),
         }
     }
     let mut panels = HashMap::new();
     let mut logout_asks = HashMap::new();
     sync_controls(&http, &config, link, &mut panels).await;
-    eprintln!("bridge: listening");
+    bridge_note!("listening");
     let mut me: Option<i64> = None;
     let mut echoes = HashSet::<i64>::new();
     let mut outbox = Outbox::default();
     loop {
         beat();
         if client.is_none() && config.store.read_session().ok().flatten().is_some() {
-            eprintln!("bridge: MAX client stopped; starting again");
+            bridge_note!("MAX client stopped; starting again");
             tokio::time::sleep(Duration::from_secs(2)).await;
             beat();
             match Client::start(Arc::clone(&config.store)).await {
@@ -841,7 +1069,7 @@ async fn run(config: Config) -> Result<(), String> {
                 }
                 Err(err) => {
                     record_error("max", &err.to_string());
-                    eprintln!("bridge: {err}");
+                    bridge_note!("{err}");
                     tokio::time::sleep(Duration::from_secs(5)).await;
                     continue;
                 }
@@ -873,6 +1101,9 @@ async fn run(config: Config) -> Result<(), String> {
         } else {
             0
         };
+        if retry_in >= 3 {
+            bridge_note!("outbox waiting {retry_in}s before the next send");
+        }
         let wake = tokio::select! {
             event = max_event(client.as_mut()) => Wake::Max(event),
             polled = poll_rx.recv() => match polled {
@@ -893,7 +1124,7 @@ async fn run(config: Config) -> Result<(), String> {
                             link = LinkState::Connecting;
                             sync_controls(&http, &config, link, &mut panels).await;
                         }
-                        Err(err) => eprintln!("bridge: {err}"),
+                        Err(err) => bridge_note!("{err}"),
                     }
                 }
             }
@@ -936,7 +1167,7 @@ async fn run(config: Config) -> Result<(), String> {
                     )
                     .await
                     {
-                        eprintln!("bridge: {err}");
+                        bridge_note!("{err}");
                     }
                 }
                 if got_updates {
@@ -959,9 +1190,9 @@ async fn run(config: Config) -> Result<(), String> {
                     let became_ready = link != LinkState::Ready;
                     link = LinkState::Ready;
                     if restored {
-                        eprintln!("bridge: MAX connection restored");
+                        bridge_note!("MAX connection restored");
                     } else {
-                        eprintln!("bridge: MAX session is ready");
+                        bridge_note!("MAX session is ready");
                     }
                     if became_ready {
                         sync_controls(&http, &config, link, &mut panels).await;
@@ -969,12 +1200,12 @@ async fn run(config: Config) -> Result<(), String> {
                     if let Some(active) = client.as_mut() {
                         if let Err(err) = flush_pending_marks(active, &config, &mut receipts).await
                         {
-                            eprintln!("bridge: pending mark flush failed: {err}");
+                            bridge_note!("pending mark flush failed: {err}");
                         }
                         if let Err(err) =
                             resync_out_receipts(active, &config, &mut http, &mut receipts, id).await
                         {
-                            eprintln!("bridge: receipt resync failed: {err}");
+                            bridge_note!("receipt resync failed: {err}");
                         }
                         match catch_up(
                             &config,
@@ -992,16 +1223,16 @@ async fn run(config: Config) -> Result<(), String> {
                         .await
                         {
                             Ok(0) if restored && !outbox_pending(&outbox) => {
-                                eprintln!("bridge: no missed messages")
+                                bridge_note!("no missed messages")
                             }
                             Ok(0) => {}
-                            Ok(count) => eprintln!("bridge: forwarded {count} missed messages"),
-                            Err(err) => eprintln!("bridge: catch-up failed: {err}"),
+                            Ok(count) => bridge_note!("forwarded {count} missed messages"),
+                            Err(err) => bridge_note!("catch-up failed: {err}"),
                         }
                     }
                 }
                 Event::Logged { note } => {
-                    eprintln!("bridge: {note}");
+                    bridge_note!("{note}");
                     if note.contains("reconnecting") || session_rejected(&note) {
                         record_error("max", &note);
                         maybe_alert(&http, &config).await;
@@ -1020,7 +1251,7 @@ async fn run(config: Config) -> Result<(), String> {
                 }
                 Event::Contact { dialog, name } => {
                     if config.mode != Mode::Thread {
-                        eprintln!("bridge: contact saved, topic needs Thread mode");
+                        bridge_note!("contact saved, topic needs Thread mode");
                         continue;
                     }
                     let Some(active) = client.as_mut() else {
@@ -1039,7 +1270,7 @@ async fn run(config: Config) -> Result<(), String> {
                         )
                         .await
                         {
-                            eprintln!("bridge: contact topic failed for chat {dialog}: {err}");
+                            bridge_note!("contact topic failed for chat {dialog}: {err}");
                         }
                     }
                 }
@@ -1056,8 +1287,8 @@ async fn run(config: Config) -> Result<(), String> {
                     if echoes.contains(&message.id) {
                         for item in &message.media {
                             if let Media::Video { video_type, .. } = item {
-                                eprintln!(
-                                    "bridge: max echo video id={} video_type={video_type:?}",
+                                bridge_note!(
+                                    "max echo video id={} video_type={video_type:?}",
                                     message.id
                                 );
                             }
@@ -1175,7 +1406,7 @@ async fn apply_out_status(
     let emoji = status_emoji(receipt.status);
     config.store.save_receipts(receipts);
     if let Err(err) = set_reaction(http, &config.token, tg_chat, tg_message, emoji).await {
-        eprintln!("bridge: reaction failed: {err}");
+        bridge_note!("reaction failed: {err}");
     }
 }
 
@@ -1240,7 +1471,7 @@ async fn flush_pending_marks(
         {
             Ok(()) => {}
             Err(err) => {
-                eprintln!("bridge: mark read failed: {err}");
+                bridge_note!("mark read failed: {err}");
                 left.push(item);
             }
         }
@@ -1261,7 +1492,7 @@ async fn resync_out_receipts(
         let marks = match client.chat_peer_marks(chat_id).await {
             Ok(marks) => marks,
             Err(err) => {
-                eprintln!("bridge: chat marks failed for {chat_id}: {err}");
+                bridge_note!("chat marks failed for {chat_id}: {err}");
                 continue;
             }
         };
@@ -1326,7 +1557,7 @@ async fn handle_read_reaction(
             .await
         {
             Ok(()) => return Ok(()),
-            Err(err) => eprintln!("bridge: mark read failed: {err}"),
+            Err(err) => bridge_note!("mark read failed: {err}"),
         }
     }
     receipts.pending_marks.push(PendingMark {
@@ -1429,9 +1660,16 @@ fn hold_head(outbox: &mut Outbox, lane: i64, err: &str, now: u64) -> u32 {
     let tries = outbox.tries.entry(lane).or_insert(0);
     *tries = tries.saturating_add(1);
     let attempt = ((*tries - 1) % PHOTO_DOWNLOAD_TRIES) + 1;
+    let pause = head_pause_secs(err);
     outbox
         .wait_until
-        .insert(lane, now.saturating_add(head_pause_secs(err)));
+        .insert(lane, now.saturating_add(pause));
+    if should_log_pause("outbox", Some(err), pause) {
+        bridge_log_line(&format!(
+            "outbox lane {lane} paused {pause}s: {}",
+            redact_telegram(err)
+        ));
+    }
     attempt
 }
 
@@ -1559,9 +1797,9 @@ async fn flush_outbox(
                 }
                 Err(err) => {
                     let attempt = hold_head(outbox, lane, &err, unix_secs());
-                    eprintln!("bridge: send failed ({attempt}/{PHOTO_DOWNLOAD_TRIES}): {err}");
+                    bridge_note!("send failed ({attempt}/{PHOTO_DOWNLOAD_TRIES}): {err}");
                     if !media_deferred(&err) && outbox.tries.get(&lane) == Some(&1) {
-                        eprintln!("bridge: telegram send failed");
+                        bridge_note!("telegram send failed");
                         record_error("telegram", &err);
                     }
                     if !media_deferred(&err) && attempt == 1 {
@@ -1608,7 +1846,7 @@ async fn catch_up(
             let batch = match client.fetch_history(chat_id, 40, from).await {
                 Ok(batch) => batch,
                 Err(err) => {
-                    eprintln!("bridge: history read failed for chat {chat_id}: {err}");
+                    bridge_note!("history read failed for chat {chat_id}: {err}");
                     if err.to_string().contains("too.many.requests") {
                         break 'chats;
                     }
@@ -1814,7 +2052,7 @@ async fn forward_max(
     if history {
         if let Some(max_id) = message.reply_to {
             if !links.max.contains_key(&max_id) {
-                eprintln!("bridge: reply target {max_id} has no Telegram message");
+                bridge_note!("reply target {max_id} has no Telegram message");
             }
         }
     }
@@ -1846,7 +2084,7 @@ async fn forward_max(
                 match download_photo(url).await {
                     Ok(bytes) => files.push((item, bytes)),
                     Err(err) => {
-                        eprintln!("bridge: photo left as a url: {err}");
+                        bridge_note!("photo left as a url: {err}");
                         photo_urls.push(url.clone());
                     }
                 }
@@ -1855,7 +2093,7 @@ async fn forward_max(
             match download_media(client, message, item).await {
                 Ok(bytes) => files.push((item, bytes)),
                 Err(err) => {
-                    eprintln!("bridge: media download failed: {err}");
+                    bridge_note!("media download failed: {err}");
                     if media_retryable(&err) {
                         deferred = Some(err);
                     }
@@ -1869,7 +2107,7 @@ async fn forward_max(
         }
         if !files.is_empty() {
             if label == "MAX" {
-                eprintln!("bridge: contact name is missing for chat {chat_id}");
+                bridge_note!("contact name is missing for chat {chat_id}");
             }
             let mut sent_any = false;
             for user_id in &config.allowed {
@@ -1907,7 +2145,7 @@ async fn forward_max(
                     )
                     .await
                     {
-                        eprintln!("bridge: media send failed: {err}");
+                        bridge_note!("media send failed: {err}");
                         continue;
                     }
                     caption_left = false;
@@ -1967,7 +2205,7 @@ async fn forward_max(
         Mode::Chat => {
             let heading = chat_heading(&sender, &title);
             if heading == "MAX" {
-                eprintln!("bridge: contact name is missing for chat {chat_id}");
+                bridge_note!("contact name is missing for chat {chat_id}");
             }
             let who = if !bold_prefix.is_empty() {
                 bold_prefix.clone()
@@ -1996,7 +2234,7 @@ async fn forward_max(
         Mode::Thread => {
             let label = topic_label(chat_id, &face, topic_sender);
             if label == "MAX" {
-                eprintln!("bridge: contact name is missing for chat {chat_id}");
+                bridge_note!("contact name is missing for chat {chat_id}");
             }
             let text = if !bold_prefix.is_empty() {
                 clip(&join_name(&bold_prefix, &body), 4000)
@@ -2029,7 +2267,7 @@ async fn forward_max(
                     if history {
                         return Err(err);
                     }
-                    eprintln!("bridge: topic send failed: {err}");
+                    bridge_note!("topic send failed: {err}");
                     let fallback = if !bold_prefix.is_empty() {
                         clip(&join_name(&bold_prefix, &body), 4000)
                     } else {
@@ -2149,7 +2387,7 @@ async fn relay_text(
     match config.mode {
         Mode::Chat => {
             if chat_heading_missing(bold_prefix) {
-                eprintln!("bridge: contact name is missing for chat {chat_id}");
+                bridge_note!("contact name is missing for chat {chat_id}");
             }
             for user_id in &config.allowed {
                 send_feed(
@@ -2171,7 +2409,7 @@ async fn relay_text(
         }
         Mode::Thread => {
             if label == "MAX" {
-                eprintln!("bridge: contact name is missing for chat {chat_id}");
+                bridge_note!("contact name is missing for chat {chat_id}");
             }
             let reply_to = message
                 .reply_to
@@ -2199,7 +2437,7 @@ async fn relay_text(
                     if history {
                         return Err(err);
                     }
-                    eprintln!("bridge: topic send failed: {err}");
+                    bridge_note!("topic send failed: {err}");
                     send_feed(
                         http,
                         config,
@@ -2373,7 +2611,7 @@ async fn ensure_topic(
                     );
                     config.store.save_topics(topics);
                 }
-                Err(err) => eprintln!("bridge: rename topic failed: {err}"),
+                Err(err) => bridge_note!("rename topic failed: {err}"),
             }
         }
         pin_topic_photo(
@@ -2436,7 +2674,7 @@ async fn pin_topic_photo(
     let url = match client.chat_photo(max_chat).await {
         Ok(url) => url,
         Err(()) => {
-            eprintln!("bridge: topic photo failed");
+            bridge_note!("topic photo failed");
             return;
         }
     };
@@ -2447,7 +2685,7 @@ async fn pin_topic_photo(
     let bytes = match download_public(&url).await {
         Ok(bytes) => bytes,
         Err(err) => {
-            eprintln!("bridge: topic photo failed: {err}");
+            bridge_note!("topic photo failed: {err}");
             return;
         }
     };
@@ -2470,7 +2708,7 @@ async fn pin_topic_photo(
     {
         Ok(sent) => sent,
         Err(err) => {
-            eprintln!("bridge: topic photo failed: {err}");
+            bridge_note!("topic photo failed: {err}");
             return;
         }
     };
@@ -2479,7 +2717,7 @@ async fn pin_topic_photo(
         .and_then(|result| result.get("message_id"))
         .and_then(Value::as_i64)
     else {
-        eprintln!("bridge: topic photo failed");
+        bridge_note!("topic photo failed");
         return;
     };
     if let Err(err) = telegram(
@@ -2494,7 +2732,7 @@ async fn pin_topic_photo(
     )
     .await
     {
-        eprintln!("bridge: topic photo pin failed: {err}");
+        bridge_note!("topic photo pin failed: {err}");
     }
     mark_topic_photo(config, topics, key);
 }
@@ -2564,17 +2802,22 @@ async fn send_text(
                 Err(err) => {
                     if let Some(wait) = retry_after(&err) {
                         if attempt < 2 {
-                            tokio::time::sleep(Duration::from_secs(wait.max(1))).await;
+                            bridge_sleep(
+                                "telegram rate limit, sendRichMessage",
+                                Duration::from_secs(wait.max(1)),
+                                Some(&err),
+                            )
+                            .await;
                             continue;
                         }
                         return Err(err);
                     }
                     if attempt < 2 && telegram_connect_again(&err) {
-                        eprintln!("bridge: rich message failed, retrying: {err}");
+                        bridge_note!("rich message failed, retrying: {err}");
                         beat();
                         continue;
                     }
-                    eprintln!("bridge: rich message failed: {err}");
+                    bridge_note!("rich message failed: {err}");
                     break;
                 }
             }
@@ -2679,7 +2922,7 @@ async fn send_media(
                 Ok(id) => id,
                 Err(err) if history => return Err(err),
                 Err(err) => {
-                    eprintln!("bridge: topic send failed: {err}");
+                    bridge_note!("topic send failed: {err}");
                     send_telegram_media(
                         http,
                         config,
@@ -2831,7 +3074,7 @@ async fn send_telegram_media(
             {
                 Ok(sent) => sent,
                 Err(err) => {
-                    eprintln!("bridge: voice send failed: {err}");
+                    bridge_note!("voice send failed: {err}");
                     send_voice_fallback(http, &config.token, fields, bytes, &err).await?
                 }
             }
@@ -2853,7 +3096,7 @@ async fn send_telegram_media(
             {
                 Ok(sent) => sent,
                 Err(err) => {
-                    eprintln!("bridge: animation send failed: {err}");
+                    bridge_note!("animation send failed: {err}");
                     telegram_file(
                         http,
                         &config.token,
@@ -2896,7 +3139,7 @@ async fn send_voice_fallback(
         .await
         {
             Ok(sent) => return Ok(sent),
-            Err(err) => eprintln!("bridge: audio send failed: {err}"),
+            Err(err) => bridge_note!("audio send failed: {err}"),
         }
     }
     let wav = ogg_to_wav(bytes)?;
@@ -2913,11 +3156,11 @@ async fn send_voice_fallback(
     .await
     {
         Ok(sent) => {
-            eprintln!("bridge: voice sent as audio");
+            bridge_note!("voice sent as audio");
             Ok(sent)
         }
         Err(err) => {
-            eprintln!("bridge: audio send failed: {err}");
+            bridge_note!("audio send failed: {err}");
             let sent = telegram_file(
                 http,
                 token,
@@ -2929,7 +3172,7 @@ async fn send_voice_fallback(
                 &wav,
             )
             .await?;
-            eprintln!("bridge: voice sent as audio");
+            bridge_note!("voice sent as audio");
             Ok(sent)
         }
     }
@@ -3603,8 +3846,8 @@ async fn download_photo(url: &str) -> Result<Vec<u8>, String> {
         match download_public(url).await {
             Ok(bytes) => return Ok(bytes),
             Err(err) => {
-                eprintln!(
-                    "bridge: photo download failed ({attempt}/{PHOTO_DOWNLOAD_TRIES}): {err}"
+                bridge_note!(
+                    "photo download failed ({attempt}/{PHOTO_DOWNLOAD_TRIES}): {err}"
                 );
                 last = err;
                 if attempt == PHOTO_DOWNLOAD_TRIES || !photo_download_again(&last) {
@@ -3830,12 +4073,25 @@ async fn read_chat_history(client: &Client, chat_id: i64) -> Result<Vec<Message>
     let mut from = unix_ms();
     let mut all: Vec<Message> = Vec::new();
     let mut capped = true;
-    for _ in 0..100 {
+    bridge_note!("history fetch started for MAX chat {chat_id}");
+    for page in 0..100 {
+        let page_started = std::time::Instant::now();
         beat();
         let batch = client
             .fetch_history(chat_id, 40, from)
             .await
             .map_err(|err| err.to_string())?;
+        let page_ms = page_started.elapsed().as_millis();
+        if page_ms >= 15_000 {
+            bridge_note!(
+                "history fetch slow for chat {chat_id}: page {page} took {page_ms}ms"
+            );
+        } else if page > 0 && page % 10 == 0 {
+            bridge_note!(
+                "history fetch chat {chat_id}: page {page}, {} messages",
+                all.len()
+            );
+        }
         if batch.is_empty() {
             capped = false;
             break;
@@ -3855,7 +4111,7 @@ async fn read_chat_history(client: &Client, chat_id: i64) -> Result<Vec<Message>
         from = oldest;
     }
     if capped {
-        eprintln!("bridge: history stopped after 100 pages for chat {chat_id}");
+        bridge_note!("history stopped after 100 pages for chat {chat_id}");
     }
     all.sort_by_key(|message| (message.time, message.id));
     all.dedup_by(|left, right| left.id == right.id);
@@ -3898,18 +4154,27 @@ async fn wipe_bot_chat(
         .filter(|(key, _)| key.starts_with(&prefix))
         .map(|(key, topic)| (key.clone(), topic.thread_id))
         .collect();
-    for (key, thread_id) in owned {
-        if let Err(err) = delete_topic(http, config, tg_user, thread_id).await {
-            eprintln!("bridge: topic delete failed: {err}");
+    bridge_note!(
+        "reread: clearing {} forum topics for telegram user {tg_user}",
+        owned.len()
+    );
+    for (key, thread_id) in &owned {
+        if let Err(err) = delete_topic(http, config, tg_user, *thread_id).await {
+            bridge_note!("topic delete failed: {err}");
         }
-        topics.remove(&key);
+        topics.remove(key);
     }
     config.store.save_topics(topics);
+    bridge_note!("reread: deleted {} forum topics", owned.len());
     let mut message_ids: Vec<i64> = links.tg.keys().copied().collect();
     message_ids.extend(map.keys().copied());
     message_ids.sort_unstable();
     message_ids.dedup();
-    for message_id in message_ids {
+    bridge_note!("reread: deleting {} bot messages", message_ids.len());
+    let total = message_ids.len();
+    let wipe_started = std::time::Instant::now();
+    let mut last_progress = wipe_started;
+    for (index, message_id) in message_ids.into_iter().enumerate() {
         let mut attempt = 0;
         loop {
             match telegram(
@@ -3925,13 +4190,26 @@ async fn wipe_bot_chat(
                     if let Some(wait) = retry_after(&err) {
                         if attempt < 2 {
                             attempt += 1;
-                            tokio::time::sleep(Duration::from_secs(wait.max(1))).await;
+                            bridge_sleep(
+                                "telegram rate limit, deleteMessage",
+                                Duration::from_secs(wait.max(1)),
+                                Some(&err),
+                            )
+                            .await;
                             continue;
                         }
                     }
                     break;
                 }
             }
+        }
+        let done = index + 1;
+        if done % 50 == 0 || last_progress.elapsed() >= Duration::from_secs(30) {
+            bridge_note!(
+                "reread: deleted {done}/{total} bot messages ({}s elapsed)",
+                wipe_started.elapsed().as_secs()
+            );
+            last_progress = std::time::Instant::now();
         }
     }
     links.tg.clear();
@@ -3943,7 +4221,7 @@ async fn wipe_bot_chat(
     config.store.save_receipts(receipts);
     map.clear();
     config.store.save_map(map);
-    eprintln!("bridge: cleared topics and bot history");
+    bridge_note!("cleared topics and bot history");
 }
 
 async fn wipe_topic(
@@ -3956,6 +4234,7 @@ async fn wipe_topic(
     tg_user: i64,
     chat_id: i64,
 ) -> Result<(), String> {
+    bridge_note!("reread: clearing topic for MAX chat {chat_id}");
     let key = topic_key(tg_user, chat_id);
     if let Some(topic) = topics.remove(&key) {
         if let Err(err) = delete_topic(http, config, tg_user, topic.thread_id).await {
@@ -3970,11 +4249,11 @@ async fn wipe_topic(
             drop_chat_links(links, &history);
             config.store.save_links(links);
         }
-        Err(err) => eprintln!("bridge: history links kept for chat {chat_id}: {err}"),
+        Err(err) => bridge_note!("history links kept for chat {chat_id}: {err}"),
     }
     seen.remove(&chat_id);
     config.store.save_seen(seen);
-    eprintln!("bridge: cleared topic for chat {chat_id}");
+    bridge_note!("cleared topic for chat {chat_id}");
     Ok(())
 }
 
@@ -4018,7 +4297,12 @@ async fn open_history_topic(
             Err(err) => {
                 if let Some(wait) = retry_after(&err) {
                     if attempt < 2 {
-                        tokio::time::sleep(Duration::from_secs(wait.max(1))).await;
+                        bridge_sleep(
+                            "telegram rate limit, createForumTopic",
+                            Duration::from_secs(wait.max(1)),
+                            Some(&err),
+                        )
+                        .await;
                         continue;
                     }
                 }
@@ -4058,7 +4342,7 @@ async fn load_topic_history(
             drop_chat_links(links, &history);
             config.store.save_links(links);
             open_history_topic(config, http, client, topics, tg_user, chat_id, "").await?;
-            eprintln!("bridge: topic recreated for chat {chat_id}");
+            bridge_note!("topic recreated for chat {chat_id}");
             rewrite = true;
         }
     }
@@ -4083,10 +4367,10 @@ async fn load_topic_history(
     let left = chat_queued(outbox, config.mode, chat_id);
     let wrote = owned.saturating_sub(left);
     if wrote > 0 {
-        eprintln!("bridge: history wrote {wrote} messages for chat {chat_id}");
+        bridge_note!("history wrote {wrote} messages for chat {chat_id}");
     }
     if left > 0 {
-        eprintln!("bridge: history is waiting on an older message in chat {chat_id}");
+        bridge_note!("history is waiting on an older message in chat {chat_id}");
     }
     Ok(())
 }
@@ -4165,19 +4449,20 @@ async fn load_all_history(
     me: Option<i64>,
     tg_user: i64,
 ) -> Result<(), String> {
+    bridge_note!("history load started for telegram user {tg_user}");
     let known = client.chat_ids().await.map_err(|err| err.to_string())?;
     let started = history_chat_ids(&known, seen, topics, tg_user);
     let quiet = match client.quiet_dialog_ids().await {
         Ok(ids) => ids,
         Err(err) => {
-            eprintln!("bridge: contact list failed: {err}");
+            bridge_note!("contact list failed: {err}");
             Vec::new()
         }
     };
     let chats = history_topic_ids(&started, &quiet);
-    eprintln!("bridge: history found {} chats", started.len());
-    eprintln!(
-        "bridge: history found {} contacts with no chat",
+    bridge_note!("history found {} chats", started.len());
+    bridge_note!(
+        "history found {} contacts with no chat",
         chats.len().saturating_sub(started.len())
     );
     let mut ready = Vec::new();
@@ -4186,12 +4471,12 @@ async fn load_all_history(
         if let Err(err) =
             open_history_topic(config, http, client, topics, tg_user, chat_id, "").await
         {
-            eprintln!("bridge: history topic failed for chat {chat_id}: {err}");
+            bridge_note!("history topic failed for chat {chat_id}: {err}");
             continue;
         }
         ready.push((chat_id, fresh));
     }
-    eprintln!("bridge: history opened {} topics", ready.len());
+    bridge_note!("history opened {} topics", ready.len());
     for (chat_id, fresh) in ready {
         if !started.contains(&chat_id) {
             continue;
@@ -4202,7 +4487,7 @@ async fn load_all_history(
         )
         .await
         {
-            eprintln!("bridge: history load failed for chat {chat_id}: {err}");
+            bridge_note!("history load failed for chat {chat_id}: {err}");
         }
     }
     Ok(())
@@ -4285,11 +4570,29 @@ async fn run_history(
     }
     let chat_id = history_chat_for_thread(topics, tg_user, status_thread);
     if reread {
+        bridge_note!(
+            "reread history requested{}{}",
+            chat_id
+                .map(|id| format!(" for MAX chat {id}"))
+                .unwrap_or_default(),
+            status_thread
+                .map(|thread| format!(" (status thread {thread})"))
+                .unwrap_or_default(),
+        );
+    } else if chat_id.is_some() || status_thread.is_some() {
+        bridge_note!(
+            "history load requested for MAX chat {:?}",
+            chat_id
+        );
+    } else {
+        bridge_note!("history load requested for all chats");
+    }
+    if reread {
         if let Some(chat_id) = chat_id {
             if let Err(err) =
                 wipe_topic(config, http, client, links, topics, seen, tg_user, chat_id).await
             {
-                eprintln!("bridge: topic reread failed for chat {chat_id}: {err}");
+                bridge_note!("topic reread failed for chat {chat_id}: {err}");
                 return Ok(());
             }
         } else {
@@ -4301,7 +4604,7 @@ async fn run_history(
         if let Err(err) =
             open_history_topic(config, http, client, topics, tg_user, chat_id, "").await
         {
-            eprintln!("bridge: history topic failed for chat {chat_id}: {err}");
+            bridge_note!("history topic failed for chat {chat_id}: {err}");
             return Ok(());
         }
         let thread_id = if reread {
@@ -4328,9 +4631,13 @@ async fn run_history(
         )
         .await
         {
-            eprintln!("bridge: history load failed for chat {chat_id}: {err}");
+            bridge_note!("history load failed for chat {chat_id}: {err}");
         }
         post_status(http, config, tg_user, thread_id, done).await;
+        bridge_note!(
+            "reread history finished for MAX chat {chat_id}{}",
+            if reread { "" } else { " (incremental load)" }
+        );
         return Ok(());
     }
     post_status(http, config, tg_user, None, text::HISTORY_LOADING).await;
@@ -4339,6 +4646,7 @@ async fn run_history(
     )
     .await?;
     post_status(http, config, tg_user, None, text::HISTORY_DONE).await;
+    bridge_note!("history load finished for telegram user {tg_user}");
     Ok(())
 }
 
@@ -4507,9 +4815,9 @@ async fn handle_update(
         let reread = is_reread_command(&text);
         if let Some(thread_id) = stray_command_topic(message, topics, from) {
             if let Err(err) = delete_topic(http, config, from, thread_id).await {
-                eprintln!("bridge: history command topic delete failed: {err}");
+                bridge_note!("history command topic delete failed: {err}");
             } else {
-                eprintln!("bridge: removed the history command topic");
+                bridge_note!("removed the history command topic");
             }
         }
         return run_history(
@@ -4549,7 +4857,7 @@ async fn handle_update(
         } else {
             "video"
         };
-        eprintln!("bridge: tg media {kind} file={file_id} video_type={video_type:?}");
+        bridge_note!("tg media {kind} file={file_id} video_type={video_type:?}");
     }
     if text.is_empty() && photo_id.is_none() && voice.is_none() && video_clip.is_none() {
         return Ok(());
@@ -4565,7 +4873,7 @@ async fn handle_update(
             Some(tg_id) => match links.tg.get(&tg_id).copied() {
                 Some(max_id) => Some(max_id),
                 None => {
-                    eprintln!("bridge: reply target {tg_id} has no MAX message");
+                    bridge_note!("reply target {tg_id} has no MAX message");
                     None
                 }
             },
@@ -4595,7 +4903,7 @@ async fn handle_update(
         Some(voice) => match fetch_telegram_file(http, &config.token, &voice.file_id).await {
             Ok(bytes) => Some((bytes, voice.duration.saturating_mul(1000).max(1000))),
             Err(err) => {
-                eprintln!("bridge: voice download failed: {err}");
+                bridge_note!("voice download failed: {err}");
                 None
             }
         },
@@ -4606,7 +4914,7 @@ async fn handle_update(
             match fetch_telegram_file(http, &config.token, file_id).await {
                 Ok(bytes) => Some((bytes, video_type)),
                 Err(err) => {
-                    eprintln!("bridge: video download failed: {err}");
+                    bridge_note!("video download failed: {err}");
                     None
                 }
             }
@@ -4643,7 +4951,7 @@ async fn handle_update(
                     )
                 }
                 Err(err) => {
-                    eprintln!("bridge: gif photo upload failed: {err}");
+                    bridge_note!("gif photo upload failed: {err}");
                     let body = text.as_str();
                     (
                         send_video_on_tcp(
@@ -4690,7 +4998,7 @@ async fn handle_update(
             sent
         }
         Err(err) if contact_error_kind(&err) == ContactErrorKind::Privacy => {
-            eprintln!("bridge: {err}");
+            bridge_note!("{err}");
             post_status(http, config, from, message.thread_id, text::CONTACT_PRIVACY).await;
             return Ok(());
         }
@@ -4712,7 +5020,7 @@ async fn handle_update(
             if let Err(err) =
                 set_reaction(http, &config.token, from, message.message_id, REACT_SENT).await
             {
-                eprintln!("bridge: reaction failed: {err}");
+                bridge_note!("reaction failed: {err}");
             }
         }
     }
@@ -4774,9 +5082,9 @@ async fn incoming_attaches(
         match fetch_telegram_file(http, token, file_id).await {
             Ok(bytes) => match upload_photo(client, &bytes).await {
                 Ok(token) => attaches.push(Attach::Photo { token }),
-                Err(err) => eprintln!("bridge: photo upload failed: {err}"),
+                Err(err) => bridge_note!("photo upload failed: {err}"),
             },
-            Err(err) => eprintln!("bridge: photo download failed: {err}"),
+            Err(err) => bridge_note!("photo download failed: {err}"),
         }
     }
     attaches
@@ -4789,12 +5097,19 @@ fn start_telegram(
     watch::Sender<i64>,
     mpsc::Receiver<Result<Vec<Update>, String>>,
 ) {
+    stop_telegram();
     let (offset_tx, offset_rx) = watch::channel(offset);
     let (poll_tx, poll_rx) = mpsc::channel(4);
     let token = token.to_owned();
-    tokio::spawn(async move {
+    let supervisor = tokio::spawn(async move {
         telegram_supervisor(token, offset_rx, poll_tx).await;
     });
+    {
+        let mut slot = TELEGRAM_SUPERVISOR
+            .lock()
+            .unwrap_or_else(|err| err.into_inner());
+        *slot = Some(supervisor.abort_handle());
+    }
     (offset_tx, poll_rx)
 }
 
@@ -4812,6 +5127,9 @@ async fn telegram_supervisor(
         ));
         {
             let mut slot = TELEGRAM_ABORT.lock().unwrap_or_else(|err| err.into_inner());
+            if let Some(prev) = slot.take() {
+                prev.abort();
+            }
             *slot = Some(task.abort_handle());
         }
         match task.await {
@@ -4844,11 +5162,12 @@ async fn telegram_poll_loop(
         match telegram_http().await {
             Ok(http) => break http,
             Err(err) => {
-                record_error("telegram", &err);
+                record_telegram_poll_error(&err);
+                bridge_sleep("telegram HTTP client setup", Duration::from_secs(3), Some(&err))
+                    .await;
                 if poll_tx.send(Err(err)).await.is_err() {
                     return false;
                 }
-                tokio::time::sleep(Duration::from_secs(3)).await;
             }
         }
     };
@@ -4868,14 +5187,20 @@ async fn telegram_poll_loop(
             .is_some_and(|updates| !updates.is_empty());
         if failed {
             if let Err(err) = &polled {
-                record_error("telegram", err);
+                record_telegram_poll_error(err);
             }
         }
+        let poll_err = polled.as_ref().err().cloned();
         if poll_tx.send(polled).await.is_err() {
             return false;
         }
         if failed {
-            tokio::time::sleep(Duration::from_secs(pause)).await;
+            bridge_sleep(
+                "telegram getUpdates",
+                Duration::from_secs(pause),
+                poll_err.as_deref(),
+            )
+            .await;
             note_telegram();
             if let Ok(fresh) = telegram_http().await {
                 http = fresh;
@@ -4900,7 +5225,9 @@ async fn telegram_poll_loop(
 }
 
 fn error_pause(err: &str) -> u64 {
-    if err.contains("502") {
+    if err.contains("409") {
+        30
+    } else if err.contains("502") {
         5
     } else {
         3
@@ -5014,7 +5341,7 @@ async fn public_http(host: &str, port: u16) -> Result<Http, String> {
         Ok(addr) => addr,
         Err(_) => match image_fallback(host, port) {
             Some(addr) => {
-                eprintln!("bridge: {host} is unreachable, using {addr}");
+                bridge_note!("{host} is unreachable, using {addr}");
                 addr
             }
             None => return Err("media host has no IPv4 address".into()),
@@ -5161,10 +5488,10 @@ async fn send_video_on_tcp(
         return send_video_note_on_tcp(client, chat_id, reply_to, bytes, photos).await;
     }
     let started = std::time::Instant::now();
-    eprintln!("bridge: max video send note=false bytes={}", bytes.len());
+    bridge_note!("max video send note=false bytes={}", bytes.len());
     let mut link = client.open_voice().await.map_err(|err| err.to_string())?;
-    eprintln!(
-        "bridge: video session open ms={}",
+    bridge_note!(
+        "video session open ms={}",
         started.elapsed().as_millis()
     );
     let ticket = link
@@ -5172,17 +5499,16 @@ async fn send_video_on_tcp(
         .await
         .map_err(|err| err.to_string())?;
     let (video_id, token) = upload_video(&ticket.url, ticket.video_id, ticket.token, bytes).await?;
-    eprintln!(
-        "bridge: video uploaded video_id={video_id} ms={}",
+    bridge_note!(
+        "video uploaded video_id={video_id} ms={}",
         started.elapsed().as_millis()
     );
     let ready = link
         .wait_video_ready(video_id, Duration::from_secs(8))
         .await
         .map_err(|err| err.to_string())?;
-    eprintln!(
-        "bridge: video ready={} video_id={video_id} ms={}",
-        ready,
+    bridge_note!(
+        "video ready={ready} video_id={video_id} ms={}",
         started.elapsed().as_millis()
     );
     let sent = link
@@ -5199,8 +5525,8 @@ async fn send_video_on_tcp(
         .await
         .map(|stamp| stamp.map(|(id, _)| id))
         .map_err(|err| err.to_string())?;
-    eprintln!(
-        "bridge: max video sent id={sent:?} note=false ms={}",
+    bridge_note!(
+        "max video sent id={sent:?} note=false ms={}",
         started.elapsed().as_millis()
     );
     Ok(sent)
@@ -5217,10 +5543,10 @@ async fn send_video_note_on_tcp(
     photos: Vec<Attach>,
 ) -> Result<Option<i64>, String> {
     let started = std::time::Instant::now();
-    eprintln!("bridge: max video_note send bytes={}", bytes.len());
+    bridge_note!("max video_note send bytes={}", bytes.len());
     let mut link = client.open_voice().await.map_err(|err| err.to_string())?;
-    eprintln!(
-        "bridge: video_note session open ms={}",
+    bridge_note!(
+        "video_note session open ms={}",
         started.elapsed().as_millis()
     );
     let ticket = link
@@ -5229,8 +5555,8 @@ async fn send_video_note_on_tcp(
         .map_err(|err| err.to_string())?;
     let (video_id, token, thumbhash) =
         upload_video_note(&ticket.url, ticket.video_id, ticket.token, bytes).await?;
-    eprintln!(
-        "bridge: video_note uploaded video_id={video_id} thumb={} ms={}",
+    bridge_note!(
+        "video_note uploaded video_id={video_id} thumb={} ms={}",
         thumbhash.is_some(),
         started.elapsed().as_millis()
     );
@@ -5238,9 +5564,8 @@ async fn send_video_note_on_tcp(
         .wait_video_ready(video_id, Duration::from_secs(8))
         .await
         .map_err(|err| err.to_string())?;
-    eprintln!(
-        "bridge: video_note ready={} video_id={video_id} ms={}",
-        ready,
+    bridge_note!(
+        "video_note ready={ready} video_id={video_id} ms={}",
         started.elapsed().as_millis()
     );
     let sent = link
@@ -5257,8 +5582,8 @@ async fn send_video_note_on_tcp(
         .await
         .map(|stamp| stamp.map(|(id, _)| id))
         .map_err(|err| err.to_string())?;
-    eprintln!(
-        "bridge: max video_note sent id={sent:?} ms={}",
+    bridge_note!(
+        "max video_note sent id={sent:?} ms={}",
         started.elapsed().as_millis()
     );
     Ok(sent)
@@ -5274,8 +5599,8 @@ async fn upload_video(
         return Err(media_size_error(bytes.len()));
     }
     let len = bytes.len();
-    eprintln!(
-        "bridge: video upload bytes={len} place={}",
+    bridge_note!(
+        "video upload bytes={len} place={}",
         upload_place(url)
     );
     let body = bytes.to_vec();
@@ -5299,10 +5624,10 @@ async fn upload_video(
         .await
         .map_err(|_| "video upload failed".to_owned())?;
     let note = upload_body_note(&body);
-    eprintln!("bridge: video upload body {note}");
+    bridge_note!("video upload body {note}");
     if note.starts_with("len=") {
         let preview: String = body.chars().take(80).collect();
-        eprintln!("bridge: video upload raw {preview:?}");
+        bridge_note!("video upload raw {preview:?}");
     }
     if let Some(err) = upload_error(&body) {
         return Err(err);
@@ -5321,8 +5646,8 @@ async fn upload_video_note(
         return Err(media_size_error(bytes.len()));
     }
     let len = bytes.len();
-    eprintln!(
-        "bridge: video_note upload bytes={len} place={}",
+    bridge_note!(
+        "video_note upload bytes={len} place={}",
         upload_place(url)
     );
     let body = bytes.to_vec();
@@ -5352,14 +5677,14 @@ async fn upload_video_note(
         .await
         .map_err(|_| "video_note upload failed".to_owned())?;
     let note = upload_body_note(&body);
-    eprintln!("bridge: video_note upload body {note}");
+    bridge_note!("video_note upload body {note}");
     if note.starts_with("len=") {
         let preview: String = body.chars().take(80).collect();
-        eprintln!("bridge: video_note upload raw {preview:?}");
+        bridge_note!("video_note upload raw {preview:?}");
     }
     if let Some(err) = upload_error(&body) {
         let preview: String = body.chars().take(200).collect();
-        eprintln!("bridge: video_note upload error raw {preview}");
+        bridge_note!("video_note upload error raw {preview}");
         return Err(err);
     }
     let token = uploaded_token(&body).unwrap_or(fallback_token);
@@ -5395,8 +5720,8 @@ async fn upload_voice(
     let ticket_url = url;
     let ticket_token = fallback_token;
     let len = bytes.len();
-    eprintln!(
-        "bridge: voice upload bytes={len} ogg={} place={}",
+    bridge_note!(
+        "voice upload bytes={len} ogg={} place={}",
         if bytes.starts_with(b"OggS") {
             "yes"
         } else {
@@ -5424,7 +5749,7 @@ async fn upload_voice(
         .text()
         .await
         .map_err(|_| "voice upload failed".to_owned())?;
-    eprintln!("bridge: voice upload body {}", upload_body_note(&body));
+    bridge_note!("voice upload body {}", upload_body_note(&body));
     if let Some(err) = upload_error(&body) {
         return Err(err);
     }
@@ -5627,7 +5952,7 @@ async fn telegram_file(
         let response = match sent {
             Ok(response) => response,
             Err(err) if attempt == 1 && telegram_send_again(&err) => {
-                eprintln!("bridge: telegram {method} failed, retrying: {err}");
+                bridge_note!("telegram {method} failed, retrying: {err}");
                 last = err;
                 continue;
             }
@@ -5639,7 +5964,7 @@ async fn telegram_file(
             Err(err) => {
                 let err = http_failure(err);
                 if attempt == 1 && telegram_send_again(&err) {
-                    eprintln!("bridge: telegram {method} failed, retrying: {err}");
+                    bridge_note!("telegram {method} failed, retrying: {err}");
                     last = err;
                     continue;
                 }

@@ -53,6 +53,20 @@ The bridge reads these variables from the environment or from `var/bridge.env`. 
 
 Optional path variables: `MAX_VAR`, `MAX_ENV_PATH`, `MAX_SESSION_PATH`, `MAX_MAP_PATH`, `MAX_LINKS_PATH`, `MAX_RECEIPTS_PATH`, `MAX_TOPICS_PATH`, `MAX_OFFSET_PATH`, `MAX_SEEN_PATH`.
 
+## Logs
+
+By default the bridge writes under `var/` next to the executable (or under `MAX_VAR` when set). On a clean start, after the single-instance lock is taken, the bridge rotates the previous run into `*.prev` files unless `BRIDGE_LOG_TRUNCATE=1` is set.
+
+| File | Content |
+| --- | --- |
+| `var/bridge.log` | Operator lines (`bridge: listening`, MAX session, reconnect, catch-up). Also copied to stderr with flush after each line when WinRunner or `Start-Process` redirects stderr. |
+| `var/errors.log` | Telegram and MAX failures with a UTC timestamp (not every operational line). |
+| `var/bridge.log.prev`, `var/errors.log.prev` | Previous run after rotation. |
+
+Optional: `BRIDGE_LOG_FILE` overrides the operator log path. `MAX_VAR` sets the directory for `bridge.log`, `errors.log`, session data, and locks when paths are not set individually.
+
+When WinRunner starts the bridge, it can set `WINRUNNER_EVENT_PIPE` to a Windows named pipe (for example `\\.\pipe\winrunner-events-max-bridge`) and `WINRUNNER_SLOT` to `max-bridge`. The bridge then mirrors operator and error lines to that pipe as UTF-8 NDJSON without changing file or stderr logging. If the pipe is missing or disconnects, the bridge keeps running.
+
 ## Sign in
 
 1. Start the program.

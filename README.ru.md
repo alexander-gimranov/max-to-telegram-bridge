@@ -53,6 +53,22 @@ MODE=Thread
 
 Необязательные пути: `MAX_VAR`, `MAX_ENV_PATH`, `MAX_SESSION_PATH`, `MAX_MAP_PATH`, `MAX_LINKS_PATH`, `MAX_RECEIPTS_PATH`, `MAX_TOPICS_PATH`, `MAX_OFFSET_PATH`, `MAX_SEEN_PATH`.
 
+## Журналы
+
+По умолчанию мост пишет в каталог `var/` рядом с исполняемым файлом (или в `MAX_VAR`, если задан). При чистом старте, после захвата lock единственного экземпляра, предыдущий запуск переименовывается в файлы `*.prev`, если не задан `BRIDGE_LOG_TRUNCATE=1`.
+
+| Файл | Содержимое |
+| --- | --- |
+| `var/bridge.log` | Операторские строки (`bridge: listening`, сессия MAX, reconnect, catch-up). Дублируются в stderr с flush после каждой строки (WinRunner, `Start-Process` с перенаправлением). |
+| `var/errors.log` | Сбои Telegram и MAX с меткой UTC (не каждая операционная строка). |
+| `var/bridge.log.prev`, `var/errors.log.prev` | Предыдущий запуск после ротации. |
+
+Необязательно: `BRIDGE_LOG_FILE` — путь операторского журнала. `MAX_VAR` — каталог для `bridge.log`, `errors.log`, сессии и lock, если отдельные пути не заданы.
+
+Для WinRunner после обновления смотрите **`var/bridge.log`** (живой мост) и **`var/errors.log`** (ошибки).
+
+Если WinRunner задаёт `WINRUNNER_EVENT_PIPE` (именованный канал Windows, например `\\.\pipe\winrunner-events-max-bridge`) и `WINRUNNER_SLOT=max-bridge`, мост дублирует операторские строки и ошибки в канал в формате NDJSON, не меняя запись в файлы и stderr. При отсутствии или обрыве канала работа моста не прерывается.
+
 ## Вход
 
 1. Запустите программу.
