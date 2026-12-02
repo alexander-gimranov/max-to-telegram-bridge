@@ -1315,6 +1315,7 @@ async fn run(config: Config) -> Result<(), String> {
                         continue;
                     }
                     if !forward_message(&message, me) || skipped_status(&message) {
+                        emit_skipped_flow(&message, me);
                         mark_seen_ready(&outbox, config.mode, &mut seen, &config.store, &message);
                         continue;
                     }
@@ -1366,6 +1367,28 @@ fn is_unseen(message: &Message, cursor: Option<Cursor>) -> bool {
 
 fn skipped_status(message: &Message) -> bool {
     matches!(message.status.as_deref(), Some("REMOVED") | Some("EDITED"))
+}
+
+fn emit_skipped_flow(message: &Message, me: Option<i64>) {
+    let Some(chat_id) = message.chat_id else {
+        return;
+    };
+    let correlation_id = winrunner_events::correlation_id(chat_id, message.id);
+    let summary = if skipped_status(message) {
+        "MAX message skipped (REMOVED/EDITED status)"
+    } else if !forward_message(message, me) {
+        "MAX message skipped (not eligible to forward)"
+    } else {
+        "MAX message skipped"
+    };
+    winrunner_events::emit_flow(
+        "max.message.skipped",
+        winrunner_events::FlowDirection::In,
+        summary,
+        Some(&correlation_id),
+        winrunner_events::FlowStatus::Skipped,
+        None,
+    );
 }
 
 fn take_missed(messages: Vec<Message>, cursor: Option<Cursor>) -> Vec<Message> {
@@ -1861,7 +1884,7 @@ async fn flush_outbox(
                 }
                 Err(err) => {
                     if err.starts_with("media deferred:") {
-                        winrunner_events::flow_telegram_send_failed(&err);
+                        winrunner_events::flow_telegram_send_warn(&err);
                     }
                     winrunner_events::flow_clear();
                     let attempt = hold_head(outbox, lane, &err, unix_secs());
@@ -1951,6 +1974,7 @@ async fn catch_up(
                 continue;
             }
             if !forward_message(&message, me) || skipped_status(&message) {
+                emit_skipped_flow(&message, me);
                 mark_seen_ready(outbox, config.mode, seen, &config.store, &message);
                 continue;
             }

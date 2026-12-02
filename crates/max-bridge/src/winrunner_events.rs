@@ -197,6 +197,25 @@ pub fn flow_telegram_send_done() {
     );
 }
 
+pub fn flow_telegram_send_warn(detail: &str) {
+    let slot = FLOW.lock().unwrap_or_else(|err| err.into_inner());
+    let Some(flow) = slot.as_ref() else {
+        return;
+    };
+    let summary = truncate_summary(detail, 120);
+    let duration_ms = flow
+        .send_started
+        .map(|start| start.elapsed().as_millis() as u64);
+    emit_flow(
+        "telegram.send.deferred",
+        FlowDirection::Out,
+        &summary,
+        Some(&flow.correlation_id),
+        FlowStatus::Warn,
+        duration_ms,
+    );
+}
+
 pub fn flow_telegram_send_failed(detail: &str) {
     let slot = FLOW.lock().unwrap_or_else(|err| err.into_inner());
     let Some(flow) = slot.as_ref() else {
@@ -346,12 +365,23 @@ fn maybe_idle_flow() {
         return;
     }
     LAST_IDLE_FLOW.store(now, Ordering::Relaxed);
+    let health = health_value();
+    let status = if health >= 0.99 {
+        FlowStatus::Ok
+    } else {
+        FlowStatus::Warn
+    };
+    let summary = if status == FlowStatus::Warn {
+        "No bridge traffic (degraded health)"
+    } else {
+        "No bridge traffic"
+    };
     emit_flow(
         "bridge.idle",
         FlowDirection::Internal,
-        "No bridge traffic",
+        summary,
         None,
-        FlowStatus::Ok,
+        status,
         None,
     );
 }
