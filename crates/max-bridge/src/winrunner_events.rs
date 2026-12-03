@@ -941,18 +941,27 @@ mod tests {
         assert_eq!(*guard.front().unwrap(), 100);
     }
 
+    /// Health tests share the stall atomics, so they must not run at the same time.
+    static HEALTH_LOCK: Mutex<()> = Mutex::new(());
+
+    fn health_lock() -> std::sync::MutexGuard<'static, ()> {
+        HEALTH_LOCK.lock().unwrap_or_else(|err| err.into_inner())
+    }
+
     #[test]
-    fn health_is_binary_when_both_ok() {
+    fn health_drops_to_zero_when_one_worker_stalls() {
+        let _guard = health_lock();
         MAX_EXPECTED.store(true, Ordering::Relaxed);
         MAX_STALL_SECS.store(0, Ordering::Relaxed);
         TG_STALL_SECS.store(0, Ordering::Relaxed);
         assert!((health_value() - 1.0).abs() < f64::EPSILON);
         MAX_STALL_SECS.store(200, Ordering::Relaxed);
-        assert!((health_value() - 0.5).abs() < f64::EPSILON);
+        assert!((health_value() - 0.0).abs() < f64::EPSILON);
     }
 
     #[test]
     fn health_unknown_max_is_degraded() {
+        let _guard = health_lock();
         MAX_EXPECTED.store(true, Ordering::Relaxed);
         TG_STALL_SECS.store(5, Ordering::Relaxed);
         MAX_STALL_SECS.store(STALL_AGE_UNKNOWN, Ordering::Relaxed);
@@ -961,6 +970,7 @@ mod tests {
 
     #[test]
     fn health_both_stalled_is_zero() {
+        let _guard = health_lock();
         MAX_EXPECTED.store(true, Ordering::Relaxed);
         TG_STALL_SECS.store(120, Ordering::Relaxed);
         MAX_STALL_SECS.store(120, Ordering::Relaxed);

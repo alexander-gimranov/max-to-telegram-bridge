@@ -6500,11 +6500,11 @@ mod tests {
         assert!(upload_error("").is_none());
         assert_eq!(
             upload_error(r#"{"error":"bad file"}"#).as_deref(),
-            Some("voice upload rejected: bad file")
+            Some("upload rejected: bad file")
         );
         assert_eq!(
             upload_error("<html>no</html>").as_deref(),
-            Some("voice upload rejected")
+            Some("upload rejected")
         );
         assert!(upload_error(r#"{"token":"abc"}"#).is_none());
         assert_eq!(uploaded_token(r#"{"token":"abc"}"#).as_deref(), Some("abc"));
