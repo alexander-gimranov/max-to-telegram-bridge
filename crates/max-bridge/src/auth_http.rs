@@ -18,14 +18,14 @@ use tokio::sync::{watch, Mutex};
 use crate::bridge_note;
 use crate::text;
 
-pub const AUTH_URL: &str = "http://127.0.0.1:8787";
-pub const MINI_APP_URL: &str = "https://127.0.0.1:8788/app";
+pub const AUTH_URL: &str = "http://127.0.0.1:5001";
+pub const MINI_APP_URL: &str = "https://127.0.0.1:5002/app";
 const AUTH_HOLD: Duration = Duration::from_secs(180);
 
 async fn bind_auth() -> Result<tokio::net::TcpListener, String> {
     let mut last = String::from("auth page failed to bind");
     for attempt in 0..40 {
-        match tokio::net::TcpListener::bind("127.0.0.1:8787").await {
+        match tokio::net::TcpListener::bind("127.0.0.1:5001").await {
             Ok(listener) => return Ok(listener),
             Err(err) => {
                 last = err.to_string();
@@ -420,7 +420,7 @@ pub async fn listen_mini(
         .with_state(MiniHub { link });
     let app = Router::new().merge(auth_api).merge(pages);
     bridge_note!("mini app at {MINI_APP_URL}");
-    axum_server::bind_rustls(SocketAddr::from(([127, 0, 0, 1], 8788)), config)
+    axum_server::bind_rustls(SocketAddr::from(([127, 0, 0, 1], 5002)), config)
         .serve(app.into_make_service_with_connect_info::<SocketAddr>())
         .await
         .map_err(|err| err.to_string())
@@ -578,8 +578,8 @@ mod tests {
 
     #[test]
     fn page_accepts_only_loopback() {
-        let local = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 8787);
-        let remote = SocketAddr::new(IpAddr::V4(Ipv4Addr::new(10, 0, 0, 8)), 8787);
+        let local = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 5001);
+        let remote = SocketAddr::new(IpAddr::V4(Ipv4Addr::new(10, 0, 0, 8)), 5001);
         assert!(from_loopback(local));
         assert!(!from_loopback(remote));
         let page = page_html();

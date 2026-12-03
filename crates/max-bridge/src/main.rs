@@ -51,7 +51,6 @@ const PHOTO_DOWNLOAD_TRIES: u32 = 3;
 const SHARED_LANE: i64 = i64::MIN;
 const SENDER_GAP: &str = "\u{2003}\u{2003}";
 const STALL_AFTER_SECS: u64 = 180;
-const WORKER_STALL_SECS: u64 = 90;
 // getUpdates must keep a positive long-poll timeout. Zero is short polling, for testing only.
 const TELEGRAM_POLL_SECS: u64 = 25;
 // A dead poll fails shortly after that wait. The limit stays above it so a live poll is not cut off.
@@ -71,7 +70,12 @@ struct BridgeInstance {
 }
 
 fn main() {
-    winrunner_events::init();
+    let wait_config = std::env::args().any(|arg| arg == "--wait-config")
+        || env::var("WINRUNNER_WAIT_CONFIG").as_deref() == Ok("1");
+    if let Err(err) = winrunner_events::init(wait_config) {
+        bridge_stderr_only(&err);
+        std::process::exit(1);
+    }
     let _instance = match hold_bridge_instance() {
         Ok(instance) => instance,
         Err(err) => {
@@ -198,13 +202,20 @@ macro_rules! bridge_note {
 }
 
 pub fn bridge_log_line(detail: &str) {
+    bridge_log_line_level("info", detail);
+}
+
+pub fn bridge_log_line_level(level: &str, detail: &str) {
     let line = format!("bridge: {detail}");
     {
         let mut stderr = std::io::stderr().lock();
         let _ = writeln!(stderr, "{line}");
         let _ = stderr.flush();
     }
-    winrunner_events::emit("info", "bridge", &line);
+    if level == "error" {
+        winrunner_events::note_error();
+    }
+    winrunner_events::emit(level, "bridge", &line);
     let mut slot = BRIDGE_LOG.lock().unwrap_or_else(|err| err.into_inner());
     if slot.is_none() {
         let path = bridge_log_path();
@@ -251,6 +262,16 @@ fn should_log_pause(context: &str, err: Option<&str>, secs: u64) -> bool {
 }
 
 async fn bridge_sleep(context: &str, duration: Duration, err: Option<&str>) {
+    bridge_sleep_gauge(context, duration, err, true).await;
+}
+
+/// `count_error_gauge`: set false when the caller already invoked `record_error` (e.g. getUpdates poll).
+async fn bridge_sleep_gauge(
+    context: &str,
+    duration: Duration,
+    err: Option<&str>,
+    count_error_gauge: bool,
+) {
     let secs = duration.as_secs().max(1);
     if should_log_pause(context, err, secs) || duration >= Duration::from_secs(2) {
         let detail = if let Some(err) = err {
@@ -260,7 +281,11 @@ async fn bridge_sleep(context: &str, duration: Duration, err: Option<&str>) {
         } else {
             format!("waiting {}ms: {context}", duration.as_millis())
         };
-        bridge_log_line(&detail);
+        let level = if err.is_some() { "warn" } else { "info" };
+        bridge_log_line_level(level, &detail);
+        if err.is_some() && count_error_gauge {
+            winrunner_events::note_error();
+        }
     }
     tokio::time::sleep(duration).await;
 }
@@ -395,7 +420,7 @@ fn untyped_line(time: i64, chat_id: i64, message_id: i64, raw: &Value) -> String
 }
 
 fn worker_down(age: Option<u64>) -> bool {
-    age.is_some_and(|age| age > WORKER_STALL_SECS)
+    age.is_some_and(|age| age > winrunner_events::WORKER_STALL_SECS)
 }
 
 fn guard(config: Config) -> Result<(), String> {
@@ -1712,10 +1737,13 @@ fn hold_head(outbox: &mut Outbox, lane: i64, err: &str, now: u64) -> u32 {
         .wait_until
         .insert(lane, now.saturating_add(pause));
     if should_log_pause("outbox", Some(err), pause) {
-        bridge_log_line(&format!(
-            "outbox lane {lane} paused {pause}s: {}",
-            redact_telegram(err)
-        ));
+        bridge_log_line_level(
+            "warn",
+            &format!(
+                "outbox lane {lane} paused {pause}s: {}",
+                redact_telegram(err)
+            ),
+        );
     }
     attempt
 }
@@ -5402,10 +5430,11 @@ async fn telegram_poll_loop(
             return false;
         }
         if failed {
-            bridge_sleep(
+            bridge_sleep_gauge(
                 "telegram getUpdates",
                 Duration::from_secs(pause),
                 poll_err.as_deref(),
+                false,
             )
             .await;
             note_telegram();

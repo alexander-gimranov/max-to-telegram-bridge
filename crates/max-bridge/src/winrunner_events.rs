@@ -1,25 +1,50 @@
-//! WinRunner dashboard bus: NDJSON v2 (`log`, `gauge`, `flow`) over a Windows named pipe.
+//! WinRunner dashboard bus: NDJSON v2 (`log`, `gauge`, `flow`) over iceoryx2 pub/sub.
 
 use std::collections::VecDeque;
 use std::env;
-use std::fs::OpenOptions;
-use std::io::Write;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::mpsc::{sync_channel, TrySendError, SyncSender};
+use std::sync::mpsc::{sync_channel, Receiver, SyncSender, TrySendError};
 use std::sync::{Mutex, OnceLock};
 use std::thread;
 use std::time::{Duration, Instant};
 
+#[cfg(windows)]
+use std::collections::BTreeMap;
+
+#[cfg(windows)]
+use winrunner_bus::{
+    child_line_topic, iox_child::ChildBus, ChildHostTopic, HostToChild, SlotName,
+};
+
+#[cfg(windows)]
+#[derive(Clone)]
+struct ConfigEnvelope {
+    rev: u64,
+    values: BTreeMap<String, String>,
+}
+
 use serde_json::json;
 
 const QUEUE_CAP: usize = 512;
-const CONNECT_PAUSE: Duration = Duration::from_millis(500);
+const LINES_PER_LANE_PER_ITER: usize = 8;
+const IOX_PUMP_SLICE: Duration = Duration::from_millis(2);
+const WRITER_IDLE_WAIT: Duration = Duration::from_millis(50);
+const PUBLISH_RETRY_ATTEMPTS: usize = 5;
 const GAUGE_TICK: Duration = Duration::from_secs(5);
+const CONFIG_WAIT: Duration = Duration::from_secs(120);
+static LAST_APPLIED_REV: AtomicU64 = AtomicU64::new(0);
 const ROLLING_SECS: u64 = 60;
 const BUS_VERSION: u64 = 2;
 
+/// Worker heartbeat stall threshold (matches `worker_down` in `main.rs`).
+/// Event-loop stall uses `STALL_AFTER_SECS` (180s) in the host runtime watchdog.
+pub const WORKER_STALL_SECS: u64 = 90;
+const STALL_AGE_UNKNOWN: u64 = u64::MAX;
+
 static ENABLED: AtomicBool = AtomicBool::new(false);
-static TX: OnceLock<SyncSender<String>> = OnceLock::new();
+static TX_LOG: OnceLock<SyncSender<String>> = OnceLock::new();
+static TX_METRICS: OnceLock<SyncSender<String>> = OnceLock::new();
+static TX_ACTIVITY: OnceLock<SyncSender<String>> = OnceLock::new();
 static DROP_WARN_AT: AtomicU64 = AtomicU64::new(0);
 static DROPPED: AtomicU64 = AtomicU64::new(0);
 
@@ -77,30 +102,177 @@ impl FlowDirection {
     }
 }
 
-pub fn init() {
+/// Initialize the WinRunner bus. With `wait_config`, blocks on the opener thread until
+/// `config_snapshot` (iceoryx2 ports are not shared across threads).
+pub fn init(wait_config: bool) -> Result<(), String> {
     #[cfg(windows)]
-    {
-        let Some(path) = env::var("WINRUNNER_EVENT_PIPE")
-            .ok()
-            .filter(|value| !value.is_empty())
-        else {
-            return;
-        };
-        let (tx, rx) = sync_channel(QUEUE_CAP);
-        let _ = TX.set(tx);
-        ENABLED.store(true, Ordering::Relaxed);
-        thread::Builder::new()
-            .name("winrunner-events".into())
-            .spawn(move || writer(path, rx))
-            .ok();
-        thread::Builder::new()
-            .name("winrunner-gauges".into())
-            .spawn(gauge_loop)
-            .ok();
-    }
+    init_iceoryx2(wait_config)?;
     #[cfg(not(windows))]
-    {
-        let _ = env::var("WINRUNNER_EVENT_PIPE");
+    let _ = wait_config;
+    thread::Builder::new()
+        .name("winrunner-gauges".into())
+        .spawn(gauge_loop)
+        .ok();
+    Ok(())
+}
+
+#[cfg(windows)]
+fn init_iceoryx2(wait_config: bool) -> Result<(), String> {
+    if env::var("WINRUNNER_BUS").as_deref() != Ok("iceoryx2") {
+        return Ok(());
+    }
+    let slot = resolve_slot();
+    let (tx_log, rx_log) = sync_channel(QUEUE_CAP);
+    let (tx_metrics, rx_metrics) = sync_channel(QUEUE_CAP);
+    let (tx_activity, rx_activity) = sync_channel(QUEUE_CAP);
+    let (config_tx, config_rx) = sync_channel(1);
+    let (ack_tx, ack_rx) = sync_channel(1);
+    thread::Builder::new()
+        .name("winrunner-bus-log".into())
+        .spawn(move || bus_thread(slot, wait_config, config_tx, ack_rx, rx_log, rx_metrics, rx_activity))
+        .ok();
+    if wait_config {
+        match config_rx.recv_timeout(CONFIG_WAIT) {
+            Ok(Ok(envelope)) => {
+                apply_values(&envelope.values);
+                LAST_APPLIED_REV.store(envelope.rev, Ordering::Relaxed);
+                let _ = ack_tx.send(());
+            }
+            Ok(Err(err)) => return Err(err),
+            Err(_) => {
+                return Err(format!(
+                    "timed out after {}s waiting for WinRunner config_snapshot",
+                    CONFIG_WAIT.as_secs()
+                ));
+            }
+        }
+    }
+    let _ = TX_LOG.set(tx_log);
+    let _ = TX_METRICS.set(tx_metrics);
+    let _ = TX_ACTIVITY.set(tx_activity);
+    ENABLED.store(true, Ordering::Relaxed);
+    Ok(())
+}
+
+#[cfg(windows)]
+fn bus_thread(
+    slot: SlotName,
+    wait_config: bool,
+    config_tx: SyncSender<Result<ConfigEnvelope, String>>,
+    ack_rx: Receiver<()>,
+    rx_log: std::sync::mpsc::Receiver<String>,
+    rx_metrics: std::sync::mpsc::Receiver<String>,
+    rx_activity: std::sync::mpsc::Receiver<String>,
+) {
+    let bus = match ChildBus::open(slot) {
+        Ok(bus) => bus,
+        Err(e) => {
+            eprintln!("bridge: winrunner iceoryx2 open failed: {e}");
+            if wait_config {
+                let _ = config_tx.send(Err(e.to_string()));
+            }
+            return;
+        }
+    };
+    if wait_config {
+        let snapshot = match wait_for_config_snapshot(&bus, CONFIG_WAIT) {
+            Ok(envelope) => envelope,
+            Err(err) => {
+                let _ = config_tx.send(Err(err));
+                return;
+            }
+        };
+        let rev = snapshot.rev;
+        if config_tx.send(Ok(snapshot)).is_err() {
+            return;
+        }
+        if ack_rx.recv().is_err() {
+            return;
+        }
+        let _ = send_config_ack(&bus, rev, "applied");
+    }
+    writer_multiplex(bus, rx_log, rx_metrics, rx_activity);
+}
+
+#[cfg(windows)]
+fn resolve_slot() -> SlotName {
+    env::var("WINRUNNER_SLOT")
+        .ok()
+        .and_then(|raw| serde_json::from_value::<SlotName>(json!(raw.trim())).ok())
+        .unwrap_or(SlotName::MaxBridge)
+}
+
+#[cfg(windows)]
+fn parse_host_line(line: &str) -> Option<HostToChild> {
+    serde_json::from_str(line.trim()).ok()
+}
+
+#[cfg(windows)]
+fn apply_values(values: &BTreeMap<String, String>) {
+    for (key, val) in values {
+        env::set_var(key, val);
+    }
+}
+
+#[cfg(windows)]
+fn apply_patch(set: &BTreeMap<String, String>, unset: &[String]) {
+    apply_values(set);
+    for key in unset {
+        env::remove_var(key);
+    }
+}
+
+#[cfg(windows)]
+fn wait_for_config_snapshot(bus: &ChildBus, timeout: Duration) -> Result<ConfigEnvelope, String> {
+    let deadline = Instant::now() + timeout;
+    let slice = Duration::from_millis(250);
+    while Instant::now() < deadline {
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        let wait = remaining.min(slice);
+        let line = bus.wait_host_line(wait).map_err(|e| e.to_string())?;
+        let Some(line) = line else {
+            continue;
+        };
+        if let Some(HostToChild::ConfigSnapshot { rev, values, .. }) = parse_host_line(&line) {
+            return Ok(ConfigEnvelope { rev, values });
+        }
+    }
+    Err(format!(
+        "timed out after {}s waiting for WinRunner config_snapshot",
+        timeout.as_secs()
+    ))
+}
+
+#[cfg(windows)]
+fn send_config_ack(bus: &ChildBus, rev: u64, status: &str) -> Result<(), String> {
+    let ack = json!({
+        "v": BUS_VERSION,
+        "kind": "config_ack",
+        "rev": rev,
+        "status": status,
+    })
+    .to_string();
+    bus.publish_line(&ack).map_err(|e| e.to_string())
+}
+
+#[cfg(windows)]
+fn apply_host_config_line(bus: &ChildBus, line: &str) {
+    let Some(msg) = parse_host_line(line) else {
+        return;
+    };
+    let last = LAST_APPLIED_REV.load(Ordering::Relaxed);
+    match msg {
+        HostToChild::ConfigSnapshot { rev, values, .. } if rev > last => {
+            apply_values(&values);
+            LAST_APPLIED_REV.store(rev, Ordering::Relaxed);
+            let _ = send_config_ack(bus, rev, "applied");
+        }
+        HostToChild::ConfigPatch { rev, set, unset, .. } if rev > last => {
+            apply_patch(&set, &unset);
+            LAST_APPLIED_REV.store(rev, Ordering::Relaxed);
+            let _ = send_config_ack(bus, rev, "applied");
+        }
+        _ => {}
     }
 }
 
@@ -249,8 +421,12 @@ pub fn set_max_expected(expected: bool) {
 }
 
 pub fn set_worker_ages(max_stall_secs: Option<u64>, tg_stall_secs: Option<u64>) {
-    MAX_STALL_SECS.store(max_stall_secs.unwrap_or(0), Ordering::Relaxed);
-    TG_STALL_SECS.store(tg_stall_secs.unwrap_or(0), Ordering::Relaxed);
+    MAX_STALL_SECS.store(stall_age_atom(max_stall_secs), Ordering::Relaxed);
+    TG_STALL_SECS.store(stall_age_atom(tg_stall_secs), Ordering::Relaxed);
+}
+
+fn stall_age_atom(age: Option<u64>) -> u64 {
+    age.unwrap_or(STALL_AGE_UNKNOWN)
 }
 
 pub fn set_outbox_lag_secs(lag: u64) {
@@ -301,12 +477,21 @@ fn gauge_loop() {
             Some(&health_severity),
         );
         if health_severity != prev_health_severity {
+            let status = flow_status_for_health(health);
+            emit_flow(
+                "bridge.health",
+                FlowDirection::Internal,
+                &health_reason(),
+                None,
+                status,
+                None,
+            );
             prev_health_severity = health_severity;
         }
         let msg_rate = rolling_count(&MSG_TIMES) as f64;
         emit_gauge(
             "bridge.msg_rate",
-            "Messages / min",
+            "Delivered",
             msg_rate,
             0.0,
             120.0,
@@ -386,16 +571,74 @@ fn maybe_idle_flow() {
     );
 }
 
-fn health_value() -> f64 {
-    let tg_ok = tg_stall_ok();
-    let max_needed = MAX_EXPECTED.load(Ordering::Relaxed);
-    let max_ok = !max_needed || max_stall_ok();
-    if tg_ok && max_ok {
-        1.0
-    } else if tg_ok || max_ok {
-        0.5
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum WorkerHealth {
+    Ok,
+    Degraded,
+    Down,
+}
+
+fn worker_health(age: u64, heartbeat_required: bool) -> WorkerHealth {
+    if !heartbeat_required {
+        return WorkerHealth::Ok;
+    }
+    if age == STALL_AGE_UNKNOWN {
+        return WorkerHealth::Degraded;
+    }
+    if age < WORKER_STALL_SECS {
+        WorkerHealth::Ok
     } else {
-        0.0
+        WorkerHealth::Down
+    }
+}
+
+fn health_value() -> f64 {
+    let tg = worker_health(TG_STALL_SECS.load(Ordering::Relaxed), true);
+    let max_needed = MAX_EXPECTED.load(Ordering::Relaxed);
+    let max = worker_health(MAX_STALL_SECS.load(Ordering::Relaxed), max_needed);
+    combine_health(tg, max)
+}
+
+fn combine_health(tg: WorkerHealth, max: WorkerHealth) -> f64 {
+    let rank = |w: WorkerHealth| match w {
+        WorkerHealth::Ok => 2_u8,
+        WorkerHealth::Degraded => 1,
+        WorkerHealth::Down => 0,
+    };
+    match rank(tg).min(rank(max)) {
+        2 => 1.0,
+        1 => 0.5,
+        _ => 0.0,
+    }
+}
+
+fn health_reason() -> String {
+    let tg = format_worker("Telegram", TG_STALL_SECS.load(Ordering::Relaxed), true);
+    if !MAX_EXPECTED.load(Ordering::Relaxed) {
+        return tg;
+    }
+    let max = format_worker("MAX", MAX_STALL_SECS.load(Ordering::Relaxed), true);
+    format!("{tg}; {max}")
+}
+
+fn format_worker(name: &str, age: u64, required: bool) -> String {
+    if !required {
+        return format!("{name}: not required");
+    }
+    if age == STALL_AGE_UNKNOWN {
+        return format!("{name}: no heartbeat yet");
+    }
+    if age >= WORKER_STALL_SECS {
+        return format!("{name}: stalled {age}s (limit {WORKER_STALL_SECS}s)");
+    }
+    format!("{name}: ok (last {age}s ago)")
+}
+
+fn flow_status_for_health(value: f64) -> FlowStatus {
+    match severity_for_health(value).as_str() {
+        "ok" => FlowStatus::Ok,
+        "warn" => FlowStatus::Warn,
+        _ => FlowStatus::Error,
     }
 }
 
@@ -407,16 +650,6 @@ fn severity_for_health(value: f64) -> String {
     } else {
         "critical".into()
     }
-}
-
-fn tg_stall_ok() -> bool {
-    let age = TG_STALL_SECS.load(Ordering::Relaxed);
-    age < 90
-}
-
-fn max_stall_ok() -> bool {
-    let age = MAX_STALL_SECS.load(Ordering::Relaxed);
-    age < 90
 }
 
 fn emit_gauge(
@@ -465,15 +698,26 @@ fn enqueue(line: String) {
     if !ENABLED.load(Ordering::Relaxed) {
         return;
     }
-    let Some(tx) = TX.get() else {
+    let topic = child_line_topic(&line);
+    let tx = match topic {
+        ChildHostTopic::Log => TX_LOG.get(),
+        ChildHostTopic::Metrics => TX_METRICS.get(),
+        ChildHostTopic::Activity => TX_ACTIVITY.get(),
+    };
+    let Some(tx) = tx else {
         return;
     };
-    match tx.try_send(line) {
-        Ok(()) => {}
-        Err(TrySendError::Full(_)) => {
-            DROPPED.fetch_add(1, Ordering::Relaxed);
+    match topic {
+        ChildHostTopic::Log => match tx.try_send(line) {
+            Ok(()) => {}
+            Err(TrySendError::Full(_)) => {
+                DROPPED.fetch_add(1, Ordering::Relaxed);
+            }
+            Err(TrySendError::Disconnected(_)) => {}
+        },
+        ChildHostTopic::Metrics | ChildHostTopic::Activity => {
+            let _ = tx.send(line);
         }
-        Err(TrySendError::Disconnected(_)) => {}
     }
 }
 
@@ -503,31 +747,143 @@ fn utc_rfc3339_ms() -> String {
 }
 
 #[cfg(windows)]
-fn writer(pipe_path: String, rx: std::sync::mpsc::Receiver<String>) {
-    let mut file: Option<std::fs::File> = None;
+fn publish_with_retry(bus: &ChildBus, topic: ChildHostTopic, line: &str) {
+    for attempt in 0..PUBLISH_RETRY_ATTEMPTS {
+        if bus.publish_topic(topic, line).is_ok() {
+            return;
+        }
+        if attempt + 1 < PUBLISH_RETRY_ATTEMPTS {
+            bus.pump(Duration::from_millis(2_u64 << attempt));
+        }
+    }
+    note_publish_failure();
+}
+
+#[cfg(windows)]
+struct BusLane<'a> {
+    topic: ChildHostTopic,
+    rx: &'a std::sync::mpsc::Receiver<String>,
+}
+
+#[cfg(windows)]
+fn drain_round_robin(
+    bus: &ChildBus,
+    lanes: &[BusLane<'_>],
+    rr: &mut usize,
+) -> usize {
+    let lane_count = lanes.len();
+    let mut per_lane = [0usize; 3];
+    let mut published = 0usize;
     loop {
-        if file.is_none() {
-            file = open_pipe_client(&pipe_path).ok();
-            if file.is_none() {
-                thread::sleep(CONNECT_PAUSE);
+        let mut progressed = false;
+        for step in 0..lane_count {
+            let idx = (*rr + step) % lane_count;
+            if per_lane[idx] >= LINES_PER_LANE_PER_ITER {
+                continue;
+            }
+            let lane = &lanes[idx];
+            if let Ok(line) = lane.rx.try_recv() {
+                publish_with_retry(bus, lane.topic, &line);
+                per_lane[idx] += 1;
+                published += 1;
+                *rr = (idx + 1) % lane_count;
+                progressed = true;
+                break;
             }
         }
-        match rx.recv_timeout(Duration::from_millis(200)) {
+        if !progressed {
+            break;
+        }
+    }
+    published
+}
+
+#[cfg(windows)]
+fn writer_multiplex(
+    bus: ChildBus,
+    rx_log: std::sync::mpsc::Receiver<String>,
+    rx_metrics: std::sync::mpsc::Receiver<String>,
+    rx_activity: std::sync::mpsc::Receiver<String>,
+) {
+    let lanes = [
+        BusLane {
+            topic: ChildHostTopic::Log,
+            rx: &rx_log,
+        },
+        BusLane {
+            topic: ChildHostTopic::Metrics,
+            rx: &rx_metrics,
+        },
+        BusLane {
+            topic: ChildHostTopic::Activity,
+            rx: &rx_activity,
+        },
+    ];
+    let mut rr: usize = 1;
+
+    loop {
+        poll_host_config(&bus);
+
+        let published = drain_round_robin(&bus, &lanes, &mut rr);
+        if published > 0 {
+            bus.pump(IOX_PUMP_SLICE);
+        }
+
+        let wait_lane = &lanes[rr % lanes.len()];
+        match wait_lane.rx.recv_timeout(WRITER_IDLE_WAIT) {
             Ok(line) => {
-                if !write_ndjson(&mut file, &line) {
-                    file = None;
-                }
+                publish_with_retry(&bus, wait_lane.topic, &line);
+                rr = (rr + 1) % lanes.len();
+                bus.pump(IOX_PUMP_SLICE);
             }
             Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
-                flush_drop_warn(&mut file);
+                flush_drop_warn(&bus);
+                bus.pump(WRITER_IDLE_WAIT);
             }
-            Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break,
+            Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
+                if rx_log.try_recv().is_err()
+                    && rx_metrics.try_recv().is_err()
+                    && rx_activity.try_recv().is_err()
+                {
+                    break;
+                }
+            }
         }
     }
 }
 
 #[cfg(windows)]
-fn flush_drop_warn(file: &mut Option<std::fs::File>) {
+fn publish_bus_line(bus: &ChildBus, line: &str) -> bool {
+    bus.publish_line(line).is_ok()
+}
+
+#[cfg(windows)]
+fn poll_host_config(bus: &ChildBus) {
+    let Ok(lines) = bus.poll_host_lines() else {
+        return;
+    };
+    for line in lines {
+        apply_host_config_line(bus, &line);
+    }
+}
+
+#[cfg(windows)]
+fn note_publish_failure() {
+    let now = unix_secs();
+    let prev = DROP_WARN_AT.load(Ordering::Relaxed);
+    if now.saturating_sub(prev) < 60 {
+        return;
+    }
+  if DROP_WARN_AT
+        .compare_exchange(prev, now, Ordering::Relaxed, Ordering::Relaxed)
+        .is_ok()
+    {
+        eprintln!("bridge: winrunner iceoryx2 publish failed; events may be dropped");
+    }
+}
+
+#[cfg(windows)]
+fn flush_drop_warn(bus: &ChildBus) {
     let pending = DROPPED.load(Ordering::Relaxed);
     if pending == 0 {
         return;
@@ -550,31 +906,9 @@ fn flush_drop_warn(file: &mut Option<std::fs::File>) {
     let warn = log_line(
         "warn",
         "bridge",
-        &format!("dropped {count} WinRunner event(s); pipe writer buffer full"),
+        &format!("dropped {count} WinRunner log line(s); log queue full"),
     );
-    if !write_ndjson(file, &warn) {
-        *file = None;
-    }
-}
-
-#[cfg(windows)]
-fn open_pipe_client(path: &str) -> std::io::Result<std::fs::File> {
-    OpenOptions::new().write(true).open(path)
-}
-
-#[cfg(windows)]
-fn write_ndjson(file: &mut Option<std::fs::File>, line: &str) -> bool {
-    let Some(out) = file.as_mut() else {
-        return false;
-    };
-    let payload = format!("{line}\n");
-    match out.write_all(payload.as_bytes()) {
-        Ok(()) => out.flush().is_ok(),
-        Err(_) => {
-            *file = None;
-            false
-        }
-    }
+    let _ = publish_bus_line(bus, &warn);
 }
 
 #[cfg(test)]
@@ -615,5 +949,21 @@ mod tests {
         assert!((health_value() - 1.0).abs() < f64::EPSILON);
         MAX_STALL_SECS.store(200, Ordering::Relaxed);
         assert!((health_value() - 0.5).abs() < f64::EPSILON);
+    }
+
+    #[test]
+    fn health_unknown_max_is_degraded() {
+        MAX_EXPECTED.store(true, Ordering::Relaxed);
+        TG_STALL_SECS.store(5, Ordering::Relaxed);
+        MAX_STALL_SECS.store(STALL_AGE_UNKNOWN, Ordering::Relaxed);
+        assert!((health_value() - 0.5).abs() < f64::EPSILON);
+    }
+
+    #[test]
+    fn health_both_stalled_is_zero() {
+        MAX_EXPECTED.store(true, Ordering::Relaxed);
+        TG_STALL_SECS.store(120, Ordering::Relaxed);
+        MAX_STALL_SECS.store(120, Ordering::Relaxed);
+        assert!((health_value() - 0.0).abs() < f64::EPSILON);
     }
 }

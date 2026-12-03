@@ -9,6 +9,7 @@ The bridge copies messages between a MAX account and a Telegram bot. It runs on 
 - Rust and Cargo, on the stable channel
 - A Telegram bot token
 - The Telegram user id of each person who can use the bot
+- The WinRunner sources next to this repository, at `../win-runner`. The bridge builds against `win-runner/rust/winrunner_bus`, so the bus settings always match the WinRunner host.
 
 ## Build
 
@@ -65,7 +66,9 @@ By default the bridge writes under `var/` next to the executable (or under `MAX_
 
 Optional: `BRIDGE_LOG_FILE` overrides the operator log path. `MAX_VAR` sets the directory for `bridge.log`, `errors.log`, session data, and locks when paths are not set individually.
 
-When WinRunner starts the bridge, it can set `WINRUNNER_EVENT_PIPE` to a Windows named pipe (for example `\\.\pipe\winrunner-events-max-bridge`) and `WINRUNNER_SLOT` to `max-bridge`. The bridge then mirrors operator and error lines to that pipe as UTF-8 NDJSON without changing file or stderr logging. If the pipe is missing or disconnects, the bridge keeps running.
+When WinRunner starts the bridge, it sets `WINRUNNER_BUS=iceoryx2` and `WINRUNNER_SLOT=max-bridge`. The bridge then mirrors operator lines, errors, gauges, and flow events to the host over iceoryx2 pub/sub as UTF-8 NDJSON without changing file or stderr logging. Optional `WINRUNNER_WAIT_CONFIG=1` or the `--wait-config` flag blocks startup until the host sends a `config_snapshot`. Without `WINRUNNER_BUS`, manual runs behave as before (files and stderr only).
+
+After you rebuild against a changed `winrunner_bus`, stop WinRunner and the bridge, and then run `win-runner\scripts\clear-iceoryx2.ps1` once. Old iceoryx2 services keep their old settings until you clear them.
 
 ## Sign in
 
@@ -75,7 +78,7 @@ When WinRunner starts the bridge, it can set `WINRUNNER_EVENT_PIPE` to a Windows
 4. Enter the phone number, then the code from the MAX call.
 5. When MAX asks for a cloud password, enter it.
 
-The mini app runs on this computer at `https://127.0.0.1:8788/app`. Without a live MAX session it shows sign-in; with a live session it shows add-contact. A browser fallback for sign-in stays at `http://127.0.0.1:8787`. The labels in this section match `LANGUAGE=en`.
+The mini app runs on this computer at `https://127.0.0.1:5002/app`. Without a live MAX session it shows sign-in; with a live session it shows add-contact. A browser fallback for sign-in stays at `http://127.0.0.1:5001`. The labels in this section match `LANGUAGE=en`.
 
 PowerShell:
 
