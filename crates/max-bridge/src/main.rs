@@ -4418,37 +4418,36 @@ async fn wipe_bot_chat(
     let total = message_ids.len();
     let wipe_started = std::time::Instant::now();
     let mut last_progress = wipe_started;
-    for (index, message_id) in message_ids.into_iter().enumerate() {
-        let mut attempt = 0;
-        loop {
-            match telegram(
-                http,
-                &config.token,
-                "deleteMessage",
-                json!({"chat_id": tg_user, "message_id": message_id}),
-            )
-            .await
-            {
-                Ok(_) => break,
-                Err(err) => {
-                    if let Some(wait) = retry_after(&err) {
-                        if attempt < 2 {
-                            attempt += 1;
-                            bridge_sleep(
-                                "telegram rate limit, deleteMessage",
-                                Duration::from_secs(wait.max(1)),
-                                Some(&err),
-                            )
-                            .await;
-                            continue;
-                        }
-                    }
-                    break;
-                }
+    let mut done = 0;
+    for chunk in message_ids.chunks(DELETE_BATCH) {
+        beat();
+        note_telegram();
+        // deleteMessages skips ids that are already gone; fall back to one by one only
+        // when the batch call itself fails.
+        if delete_with_retry(
+            http,
+            config,
+            "deleteMessages",
+            json!({"chat_id": tg_user, "message_ids": chunk}),
+        )
+        .await
+        .is_err()
+        {
+            for message_id in chunk {
+                let _ = delete_with_retry(
+                    http,
+                    config,
+                    "deleteMessage",
+                    json!({"chat_id": tg_user, "message_id": message_id}),
+                )
+                .await;
             }
         }
-        let done = index + 1;
-        if done % 50 == 0 || last_progress.elapsed() >= Duration::from_secs(30) {
+        done += chunk.len();
+        if done % 500 < DELETE_BATCH
+            || done == total
+            || last_progress.elapsed() >= Duration::from_secs(30)
+        {
             bridge_note!(
                 "reread: deleted {done}/{total} bot messages ({}s elapsed)",
                 wipe_started.elapsed().as_secs()
@@ -4466,6 +4465,39 @@ async fn wipe_bot_chat(
     map.clear();
     config.store.save_map(map);
     bridge_note!("cleared topics and bot history");
+}
+
+/// Telegram's limit for one `deleteMessages` call.
+const DELETE_BATCH: usize = 100;
+
+/// Calls a delete method, waiting out up to two rate limits.
+async fn delete_with_retry(
+    http: &Http,
+    config: &Config,
+    method: &str,
+    body: Value,
+) -> Result<(), String> {
+    let mut attempt = 0;
+    loop {
+        match telegram(http, &config.token, method, body.clone()).await {
+            Ok(_) => return Ok(()),
+            Err(err) => {
+                if let Some(wait) = retry_after(&err) {
+                    if attempt < 2 {
+                        attempt += 1;
+                        bridge_sleep(
+                            &format!("telegram rate limit, {method}"),
+                            Duration::from_secs(wait.max(1)),
+                            Some(&err),
+                        )
+                        .await;
+                        continue;
+                    }
+                }
+                return Err(err);
+            }
+        }
+    }
 }
 
 async fn wipe_topic(
@@ -4784,7 +4816,48 @@ async fn post_status(
     let _ = telegram(http, &config.token, "sendMessage", body).await;
 }
 
+/// When the last history load or reread finished, in unix seconds.
+static HISTORY_DONE_AT: AtomicU64 = AtomicU64::new(0);
+
+/// History requests that arrive this soon after a run were queued while it ran.
+const HISTORY_REPEAT_SECS: u64 = 5;
+
+fn history_just_finished(now: u64) -> bool {
+    let done = HISTORY_DONE_AT.load(Ordering::Relaxed);
+    done != 0 && now.saturating_sub(done) <= HISTORY_REPEAT_SECS
+}
+
+/// Runs a history load or reread. The bridge handles nothing else while it runs, so clicks
+/// sent meanwhile arrive right after it ends: skip those instead of starting it all again.
 async fn run_history(
+    config: &Config,
+    http: &mut Http,
+    client: &mut Client,
+    map: &mut HashMap<i64, i64>,
+    links: &mut Links,
+    receipts: &mut Receipts,
+    topics: &mut HashMap<String, Topic>,
+    seen: &mut HashMap<i64, Cursor>,
+    outbox: &mut Outbox,
+    me: Option<i64>,
+    tg_user: i64,
+    status_thread: Option<i64>,
+    reread: bool,
+) -> Result<(), String> {
+    if history_just_finished(unix_secs()) {
+        bridge_note!("ignored a history request sent while the previous one was running");
+        return Ok(());
+    }
+    let result = run_history_now(
+        config, http, client, map, links, receipts, topics, seen, outbox, me, tg_user,
+        status_thread, reread,
+    )
+    .await;
+    HISTORY_DONE_AT.store(unix_secs(), Ordering::Relaxed);
+    result
+}
+
+async fn run_history_now(
     config: &Config,
     http: &mut Http,
     client: &mut Client,
@@ -6502,6 +6575,16 @@ mod tests {
             retry_after("telegram sendMessage returned 400 Bad Request"),
             None
         );
+    }
+
+    #[test]
+    fn queued_history_clicks_are_skipped() {
+        HISTORY_DONE_AT.store(1_000, Ordering::Relaxed);
+        assert!(history_just_finished(1_000));
+        assert!(history_just_finished(1_000 + HISTORY_REPEAT_SECS));
+        assert!(!history_just_finished(1_000 + HISTORY_REPEAT_SECS + 1));
+        HISTORY_DONE_AT.store(0, Ordering::Relaxed);
+        assert!(!history_just_finished(5));
     }
 
     #[test]
