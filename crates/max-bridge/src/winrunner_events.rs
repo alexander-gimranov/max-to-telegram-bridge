@@ -308,6 +308,18 @@ pub fn emit_flow(
     enqueue(value.to_string());
 }
 
+/// History load and reread steps, grouped in Activity under one correlation id.
+pub fn emit_history(step: &str, summary: &str, status: FlowStatus, duration_ms: Option<u64>) {
+    emit_flow(
+        step,
+        FlowDirection::Internal,
+        summary,
+        Some("history"),
+        status,
+        duration_ms,
+    );
+}
+
 pub fn correlation_id(chat_id: i64, message_id: i64) -> String {
     format!("{chat_id:x}-{message_id:x}")
 }

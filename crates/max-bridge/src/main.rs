@@ -4410,6 +4410,12 @@ async fn wipe_bot_chat(
     }
     config.store.save_topics(topics);
     bridge_note!("reread: deleted {} forum topics", owned.len());
+    winrunner_events::emit_history(
+        "history.wipe",
+        &format!("Deleted {} forum topics", owned.len()),
+        winrunner_events::FlowStatus::Ok,
+        None,
+    );
     let mut message_ids: Vec<i64> = links.tg.keys().copied().collect();
     message_ids.extend(map.keys().copied());
     message_ids.sort_unstable();
@@ -4451,6 +4457,12 @@ async fn wipe_bot_chat(
             bridge_note!(
                 "reread: deleted {done}/{total} bot messages ({}s elapsed)",
                 wipe_started.elapsed().as_secs()
+            );
+            winrunner_events::emit_history(
+                "history.wipe",
+                &format!("Deleted {done}/{total} bot messages"),
+                winrunner_events::FlowStatus::Ok,
+                Some(wipe_started.elapsed().as_millis() as u64),
             );
             last_progress = std::time::Instant::now();
         }
@@ -4753,17 +4765,45 @@ async fn load_all_history(
         ready.push((chat_id, fresh));
     }
     bridge_note!("history opened {} topics", ready.len());
+    let total = ready
+        .iter()
+        .filter(|(chat_id, _)| started.contains(chat_id))
+        .count();
+    winrunner_events::emit_history(
+        "history.chats",
+        &format!("Found {total} chats, opened {} topics", ready.len()),
+        winrunner_events::FlowStatus::Ok,
+        None,
+    );
+    let mut index = 0;
     for (chat_id, fresh) in ready {
         if !started.contains(&chat_id) {
             continue;
         }
-        if let Err(err) = load_topic_history(
+        index += 1;
+        let chat_started = std::time::Instant::now();
+        let loaded = load_topic_history(
             config, http, client, map, links, receipts, topics, seen, outbox, me, tg_user, chat_id,
             fresh,
         )
-        .await
-        {
-            bridge_note!("history load failed for chat {chat_id}: {err}");
+        .await;
+        let elapsed = Some(chat_started.elapsed().as_millis() as u64);
+        match loaded {
+            Ok(()) => winrunner_events::emit_history(
+                "history.chat",
+                &format!("Loaded chat {index}/{total}"),
+                winrunner_events::FlowStatus::Ok,
+                elapsed,
+            ),
+            Err(err) => {
+                bridge_note!("history load failed for chat {chat_id}: {err}");
+                winrunner_events::emit_history(
+                    "history.chat",
+                    &format!("Chat {index}/{total} failed: {err}"),
+                    winrunner_events::FlowStatus::Warn,
+                    elapsed,
+                );
+            }
         }
     }
     Ok(())
@@ -4846,14 +4886,43 @@ async fn run_history(
 ) -> Result<(), String> {
     if history_just_finished(unix_secs()) {
         bridge_note!("ignored a history request sent while the previous one was running");
+        winrunner_events::emit_history(
+            "history.skipped",
+            "Ignored a repeat click sent during the previous run",
+            winrunner_events::FlowStatus::Skipped,
+            None,
+        );
         return Ok(());
     }
+    let what = if reread { "Reread" } else { "History load" };
+    winrunner_events::emit_history(
+        "history.start",
+        &format!("{what} started"),
+        winrunner_events::FlowStatus::Ok,
+        None,
+    );
+    let started = std::time::Instant::now();
     let result = run_history_now(
         config, http, client, map, links, receipts, topics, seen, outbox, me, tg_user,
         status_thread, reread,
     )
     .await;
     HISTORY_DONE_AT.store(unix_secs(), Ordering::Relaxed);
+    let elapsed = Some(started.elapsed().as_millis() as u64);
+    match &result {
+        Ok(()) => winrunner_events::emit_history(
+            "history.done",
+            &format!("{what} finished"),
+            winrunner_events::FlowStatus::Ok,
+            elapsed,
+        ),
+        Err(err) => winrunner_events::emit_history(
+            "history.failed",
+            &format!("{what} failed: {err}"),
+            winrunner_events::FlowStatus::Error,
+            elapsed,
+        ),
+    }
     result
 }
 
