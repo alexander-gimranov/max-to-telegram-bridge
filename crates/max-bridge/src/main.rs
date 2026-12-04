@@ -2973,7 +2973,7 @@ async fn send_text_inner(
             body["message_thread_id"] = json!(thread_id);
         }
         if let Some(reply_to) = reply_to {
-            body["reply_parameters"] = json!({"message_id": reply_to});
+            body["reply_parameters"] = reply_parameters(reply_to);
         }
         for attempt in 0..3 {
             match telegram(http, &config.token, "sendRichMessage", body.clone()).await {
@@ -3010,7 +3010,7 @@ async fn send_text_inner(
         body["entities"] = entities;
     }
     if let Some(reply_to) = reply_to {
-        body["reply_to_message_id"] = json!(reply_to);
+        body["reply_parameters"] = reply_parameters(reply_to);
     }
     let sent = telegram(http, &config.token, "sendMessage", body).await?;
     telegram_message_id(&sent, "sendMessage")
@@ -3257,7 +3257,10 @@ async fn send_telegram_media(
         fields.push(("message_thread_id".to_owned(), thread_id.to_string()));
     }
     if let Some(reply_to) = reply_to {
-        fields.push(("reply_to_message_id".to_owned(), reply_to.to_string()));
+        fields.push((
+            "reply_parameters".to_owned(),
+            reply_parameters(reply_to).to_string(),
+        ));
     }
     if !caption.is_empty() {
         fields.push(("caption".to_owned(), caption.to_owned()));
@@ -3999,6 +4002,12 @@ fn is_stamp(text: &str) -> bool {
         11 | 14 => *byte == b':',
         _ => byte.is_ascii_digit(),
     })
+}
+
+/// Reply target for Telegram sends. If the target was deleted, Telegram sends the message
+/// without the quote instead of failing with "message to be replied not found".
+fn reply_parameters(reply_to: i64) -> Value {
+    json!({"message_id": reply_to, "allow_sending_without_reply": true})
 }
 
 fn bold_prefix_entities(prefix: &str, text: &str) -> Option<Value> {
@@ -6493,6 +6502,13 @@ mod tests {
             retry_after("telegram sendMessage returned 400 Bad Request"),
             None
         );
+    }
+
+    #[test]
+    fn reply_survives_deleted_target() {
+        let params = reply_parameters(42);
+        assert_eq!(params["message_id"], 42);
+        assert_eq!(params["allow_sending_without_reply"], true);
     }
 
     #[test]
