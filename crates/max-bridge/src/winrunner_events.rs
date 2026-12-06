@@ -55,6 +55,9 @@ static MAX_EXPECTED: AtomicBool = AtomicBool::new(false);
 static MAX_STALL_SECS: AtomicU64 = AtomicU64::new(0);
 static TG_STALL_SECS: AtomicU64 = AtomicU64::new(0);
 static OUTBOX_LAG_SECS: AtomicU64 = AtomicU64::new(0);
+// Last known link state: true after a good call, false after a failed one.
+static TG_CONNECTED: AtomicBool = AtomicBool::new(false);
+static MAX_CONNECTED: AtomicBool = AtomicBool::new(false);
 
 static LAST_IDLE_FLOW: AtomicU64 = AtomicU64::new(0);
 static LAST_TRAFFIC: AtomicU64 = AtomicU64::new(0);
@@ -441,6 +444,37 @@ fn stall_age_atom(age: Option<u64>) -> u64 {
     age.unwrap_or(STALL_AGE_UNKNOWN)
 }
 
+/// Telegram is up when the last getUpdates call succeeded.
+pub fn set_telegram_connected(up: bool) {
+    TG_CONNECTED.store(up, Ordering::Relaxed);
+}
+
+/// MAX is up from `Ready` until the client reconnects, stops or logs out.
+pub fn set_max_connected(up: bool) {
+    MAX_CONNECTED.store(up, Ordering::Relaxed);
+}
+
+/// Severity for a 0/1 link gauge. A link nobody needs is never critical.
+fn link_severity(up: bool, required: bool) -> &'static str {
+    if up || !required {
+        "ok"
+    } else {
+        "critical"
+    }
+}
+
+fn emit_link_gauge(id: &str, label: &str, up: bool, required: bool) {
+    emit_gauge(
+        id,
+        label,
+        if up { 1.0 } else { 0.0 },
+        0.0,
+        1.0,
+        "",
+        Some(link_severity(up, required)),
+    );
+}
+
 pub fn set_outbox_lag_secs(lag: u64) {
     OUTBOX_LAG_SECS.store(lag, Ordering::Relaxed);
 }
@@ -543,6 +577,18 @@ fn gauge_loop() {
             300.0,
             "s",
             Some(lag_severity),
+        );
+        emit_link_gauge(
+            "bridge.telegram_up",
+            "Telegram connected",
+            TG_CONNECTED.load(Ordering::Relaxed),
+            true,
+        );
+        emit_link_gauge(
+            "bridge.max_up",
+            "MAX connected",
+            MAX_CONNECTED.load(Ordering::Relaxed),
+            MAX_EXPECTED.load(Ordering::Relaxed),
         );
         maybe_idle_flow();
     }
@@ -936,6 +982,13 @@ mod tests {
             value.get("kind").and_then(serde_json::Value::as_str),
             Some("log")
         );
+    }
+
+    #[test]
+    fn link_gauge_is_critical_only_when_required() {
+        assert_eq!(link_severity(true, true), "ok");
+        assert_eq!(link_severity(false, true), "critical");
+        assert_eq!(link_severity(false, false), "ok");
     }
 
     #[test]

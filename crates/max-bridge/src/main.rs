@@ -981,6 +981,8 @@ fn set_client(
         *abort = Some(client.abort_handle());
         expect_max(true);
     }
+    // A new client is not connected until MAX sends Ready.
+    winrunner_events::set_max_connected(false);
     let _ = published.send(next.as_ref().map(Client::link));
     *slot = next;
 }
@@ -1227,6 +1229,7 @@ async fn run(config: Config) -> Result<(), String> {
                     ready_count = ready_count.saturating_add(1);
                     let became_ready = link != LinkState::Ready;
                     link = LinkState::Ready;
+                    winrunner_events::set_max_connected(true);
                     if restored {
                         bridge_note!("MAX connection restored");
                     } else {
@@ -1272,6 +1275,7 @@ async fn run(config: Config) -> Result<(), String> {
                 Event::Logged { note } => {
                     bridge_note!("{note}");
                     if note.contains("reconnecting") || session_rejected(&note) {
+                        winrunner_events::set_max_connected(false);
                         record_error("max", &note);
                         maybe_alert(&http, &config).await;
                     }
@@ -5549,6 +5553,7 @@ async fn telegram_poll_loop(
         match telegram_http().await {
             Ok(http) => break http,
             Err(err) => {
+                winrunner_events::set_telegram_connected(false);
                 record_telegram_poll_error(&err);
                 bridge_sleep("telegram HTTP client setup", Duration::from_secs(3), Some(&err))
                     .await;
@@ -5563,6 +5568,7 @@ async fn telegram_poll_loop(
         let offset = *offset_rx.borrow_and_update();
         let polled = poll_telegram(&http, &token, offset).await;
         let failed = polled.is_err();
+        winrunner_events::set_telegram_connected(!failed);
         let pause = polled
             .as_ref()
             .err()
