@@ -9,7 +9,7 @@ use tokio_rustls::TlsConnector;
 
 use crate::conn::{dial_api, tls_config};
 use crate::error::{Error, Result};
-use crate::models::{mobile_handshake_payload, Attach, VideoTicket, VoiceTicket};
+use crate::models::{mobile_handshake_payload, Attach, FileTicket, VideoTicket, VoiceTicket};
 use crate::profile::Session;
 
 const HOST: &str = "api.oneme.ru";
@@ -20,6 +20,7 @@ pub struct VoiceLink {
     seq: u16,
     hold: Arc<AtomicBool>,
     cids: Arc<Mutex<Vec<i64>>>,
+    last_reply: String,
 }
 
 impl Drop for VoiceLink {
@@ -47,7 +48,13 @@ impl VoiceLink {
             seq,
             hold,
             cids,
+            last_reply: String::new(),
         })
+    }
+
+    /// Shape of the last reply (keys only, no values), for logs.
+    pub fn last_reply(&self) -> &str {
+        &self.last_reply
     }
 
     pub async fn ticket(&mut self) -> Result<VoiceTicket> {
@@ -60,7 +67,12 @@ impl VoiceLink {
         video_ticket(&payload)
     }
 
-    /// Wait for NOTIF_ATTACH (136) with matching videoId.
+    pub async fn ticket_file(&mut self) -> Result<FileTicket> {
+        let payload = roundtrip(self, 87, file_upload_request()).await?;
+        file_ticket(&payload)
+    }
+
+    /// Wait for NOTIF_ATTACH (136) with matching videoId (or fileId).
     /// Returns `true` if ready arrived, `false` if `timeout` elapsed.
     pub async fn wait_video_ready(&mut self, video_id: i64, timeout: Duration) -> Result<bool> {
         match tokio::time::timeout(timeout, async {
@@ -111,6 +123,27 @@ impl VoiceLink {
                 wave,
                 photos,
             ),
+        )
+        .await?;
+        Ok(sent_stamp(&payload))
+    }
+
+    pub async fn finish_file(
+        &mut self,
+        chat_id: i64,
+        text: &str,
+        reply_to: Option<i64>,
+        file_id: i64,
+        photos: &[Attach],
+    ) -> Result<Option<(i64, i64)>> {
+        let cid = now_ms();
+        if let Ok(mut extra) = self.cids.lock() {
+            extra.push(cid);
+        }
+        let payload = roundtrip(
+            self,
+            64,
+            send_file_request(chat_id, text, cid, reply_to, file_id, photos),
         )
         .await?;
         Ok(sent_stamp(&payload))
@@ -207,8 +240,10 @@ async fn roundtrip(link: &mut VoiceLink, opcode: u16, payload: rmpv::Value) -> R
         stream: &mut link.stream,
         seq: link.seq,
     };
-    let value = roundtrip_on(&mut seq, opcode, payload).await?;
+    let value = roundtrip_on(&mut seq, opcode, payload).await;
     link.seq = seq.seq;
+    let value = value?;
+    link.last_reply = reply_note(opcode, &value);
     Ok(value)
 }
 
@@ -227,9 +262,10 @@ async fn roundtrip_on(
         link.stream.write_all(&frame).await?;
         link.stream.flush().await?;
         loop {
-            let (cmd, got, opcode, body) = read_frame(link.stream).await?;
-            // Keep scanning: NOTIF_ATTACH (136) can arrive before the reply.
-            if opcode == 136 {
+            let (cmd, got, got_opcode, body) = read_frame(link.stream).await?;
+            // Keep scanning: NOTIF_ATTACH (136) and other pushes can arrive
+            // before the reply, and a push may reuse a low seq.
+            if got_opcode != opcode {
                 continue;
             }
             if got != seq && got != (seq & 0xff) {
@@ -360,6 +396,11 @@ fn video_upload_request(note: bool) -> rmpv::Value {
     ])
 }
 
+/// FILE_UPLOAD (87): one slot; the reply carries `info[0].url` and `fileId`.
+fn file_upload_request() -> rmpv::Value {
+    rmpv::Value::Map(vec![pair("count", int(1))])
+}
+
 fn login_request(token: &str) -> rmpv::Value {
     rmpv::Value::Map(vec![
         pair("interactive", rmpv::Value::Boolean(true)),
@@ -383,6 +424,40 @@ fn send_request(
     wave: &[u8],
     photos: &[Attach],
 ) -> rmpv::Value {
+    let audio = rmpv::Value::Map(vec![
+        pair("_type", text("AUDIO")),
+        pair("audioId", int(audio_id)),
+        pair("token", text(token)),
+        pair("duration", int(duration_ms.max(1000))),
+        pair("wave", wave_bin(wave)),
+    ]);
+    message_request(chat_id, text_body, cid, reply_to, photos, audio)
+}
+
+fn send_file_request(
+    chat_id: i64,
+    text_body: &str,
+    cid: i64,
+    reply_to: Option<i64>,
+    file_id: i64,
+    photos: &[Attach],
+) -> rmpv::Value {
+    let file = rmpv::Value::Map(vec![
+        pair("_type", text("FILE")),
+        pair("fileId", int(file_id)),
+    ]);
+    message_request(chat_id, text_body, cid, reply_to, photos, file)
+}
+
+/// MSG_SEND body: photos first, then the one uploaded attach.
+fn message_request(
+    chat_id: i64,
+    text_body: &str,
+    cid: i64,
+    reply_to: Option<i64>,
+    photos: &[Attach],
+    attach: rmpv::Value,
+) -> rmpv::Value {
     let mut attaches = Vec::new();
     for photo in photos {
         if let Attach::Photo { token } = photo {
@@ -392,13 +467,7 @@ fn send_request(
             ]));
         }
     }
-    attaches.push(rmpv::Value::Map(vec![
-        pair("_type", text("AUDIO")),
-        pair("audioId", int(audio_id)),
-        pair("token", text(token)),
-        pair("duration", int(duration_ms.max(1000))),
-        pair("wave", wave_bin(wave)),
-    ]));
+    attaches.push(attach);
     let mut message = vec![
         pair("text", text(text_body)),
         pair("cid", int(cid)),
@@ -471,6 +540,23 @@ fn video_ticket(payload: &rmpv::Value) -> Result<VideoTicket> {
     })
 }
 
+fn file_ticket(payload: &rmpv::Value) -> Result<FileTicket> {
+    let info = map_get(payload, "info")
+        .and_then(|value| match value {
+            rmpv::Value::Array(items) => items.first(),
+            _ => None,
+        })
+        .ok_or_else(|| Error::Protocol("file upload did not return a url".into()))?;
+    let url = map_get(info, "url")
+        .and_then(as_string)
+        .filter(|url| !url.is_empty())
+        .ok_or_else(|| Error::Protocol("file upload did not return a url".into()))?;
+    let file_id = map_get(info, "fileId")
+        .and_then(as_i64)
+        .ok_or_else(|| Error::Protocol("file upload did not return an id".into()))?;
+    Ok(FileTicket { url, file_id })
+}
+
 fn send_video_request(
     chat_id: i64,
     text_body: &str,
@@ -482,15 +568,6 @@ fn send_video_request(
     thumbhash: Option<&[u8]>,
     photos: &[Attach],
 ) -> rmpv::Value {
-    let mut attaches = Vec::new();
-    for photo in photos {
-        if let Attach::Photo { token } = photo {
-            attaches.push(rmpv::Value::Map(vec![
-                pair("_type", text("PHOTO")),
-                pair("photoToken", text(token)),
-            ]));
-        }
-    }
     // Regular: videoId + token + videoType:0 (after VIDEO_READY).
     // Note (mobile): token + videoType:1 + thumbhash (empty ok; server fills).
     let video = if video_type == Some(1) {
@@ -511,27 +588,54 @@ fn send_video_request(
             pair("videoType", int(0)),
         ]
     };
-    attaches.push(rmpv::Value::Map(video));
-    let mut message = vec![
-        pair("text", text(text_body)),
-        pair("cid", int(cid)),
-        pair("elements", rmpv::Value::Array(Vec::new())),
-        pair("attaches", rmpv::Value::Array(attaches)),
-    ];
-    if let Some(reply_to) = reply_to {
-        message.push(pair(
-            "link",
-            rmpv::Value::Map(vec![
-                pair("type", text("REPLY")),
-                pair("messageId", int(reply_to)),
-            ]),
-        ));
+    message_request(
+        chat_id,
+        text_body,
+        cid,
+        reply_to,
+        photos,
+        rmpv::Value::Map(video),
+    )
+}
+
+fn reply_note(opcode: u16, value: &rmpv::Value) -> String {
+    format!("op={opcode} shape={}", value_shape(value, 3))
+}
+
+/// Types and map keys only, never values: safe to log.
+fn value_shape(value: &rmpv::Value, depth: u8) -> String {
+    match value {
+        rmpv::Value::Nil => "nil".into(),
+        rmpv::Value::Boolean(_) => "bool".into(),
+        rmpv::Value::Integer(_) => "int".into(),
+        rmpv::Value::F32(_) | rmpv::Value::F64(_) => "float".into(),
+        rmpv::Value::String(_) => "str".into(),
+        rmpv::Value::Binary(bytes) => format!("bin[{}]", bytes.len()),
+        rmpv::Value::Ext(kind, bytes) => format!("ext{kind}[{}]", bytes.len()),
+        rmpv::Value::Array(items) => match items.first() {
+            Some(first) if depth > 0 => {
+                format!("[{}; {}]", items.len(), value_shape(first, depth - 1))
+            }
+            _ => format!("[{}]", items.len()),
+        },
+        rmpv::Value::Map(items) => {
+            let fields: Vec<String> = items
+                .iter()
+                .map(|(name, item)| {
+                    let name = match name {
+                        rmpv::Value::String(name) => name.as_str().unwrap_or("?").to_owned(),
+                        other => value_shape(other, 0),
+                    };
+                    if depth > 0 {
+                        format!("{name}:{}", value_shape(item, depth - 1))
+                    } else {
+                        name
+                    }
+                })
+                .collect();
+            format!("{{{}}}", fields.join(","))
+        }
     }
-    rmpv::Value::Map(vec![
-        pair("chatId", int(chat_id)),
-        pair("notify", rmpv::Value::Boolean(true)),
-        pair("message", rmpv::Value::Map(message)),
-    ])
 }
 
 fn sent_stamp(payload: &rmpv::Value) -> Option<(i64, i64)> {
@@ -690,6 +794,52 @@ mod tests {
                 .and_then(as_i64),
             Some(4)
         );
+    }
+
+    #[test]
+    fn file_send_carries_photos_then_file_id() {
+        let photos = [Attach::Photo { token: "ph".into() }];
+        let value = send_file_request(9, "caption", 3, Some(4), 77, &photos);
+        let message = map_get(&value, "message").unwrap();
+        assert_eq!(
+            map_get(message, "text").and_then(as_string),
+            Some("caption".into())
+        );
+        let attaches = match map_get(message, "attaches") {
+            Some(rmpv::Value::Array(items)) => items.clone(),
+            other => panic!("attaches are {other:?}"),
+        };
+        assert_eq!(attaches.len(), 2);
+        assert_eq!(
+            map_get(&attaches[0], "_type").and_then(as_string),
+            Some("PHOTO".into())
+        );
+        assert_eq!(
+            map_get(&attaches[1], "_type").and_then(as_string),
+            Some("FILE".into())
+        );
+        assert_eq!(map_get(&attaches[1], "fileId").and_then(as_i64), Some(77));
+        assert_eq!(
+            map_get(message, "link")
+                .and_then(|item| map_get(item, "messageId"))
+                .and_then(as_i64),
+            Some(4)
+        );
+    }
+
+    #[test]
+    fn file_ticket_reads_url_and_file_id() {
+        let payload = rmpv::Value::Map(vec![pair(
+            "info",
+            rmpv::Value::Array(vec![rmpv::Value::Map(vec![
+                pair("url", text("https://up.example/file")),
+                pair("fileId", int(55)),
+            ])]),
+        )]);
+        let ticket = file_ticket(&payload).unwrap();
+        assert_eq!(ticket.url, "https://up.example/file");
+        assert_eq!(ticket.file_id, 55);
+        assert!(file_ticket(&rmpv::Value::Map(Vec::new())).is_err());
     }
 
     #[test]

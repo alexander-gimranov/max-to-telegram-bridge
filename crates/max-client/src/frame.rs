@@ -26,6 +26,7 @@ pub const MSG_SEND: i64 = 64;
 pub const PHOTO_UPLOAD: i64 = 80;
 pub const VIDEO_UPLOAD: i64 = 82;
 pub const VIDEO_PLAY: i64 = 83;
+pub const FILE_DOWNLOAD: i64 = 88;
 pub const AUTH_LOGIN_CHECK_PASSWORD: i64 = 115;
 pub const NOTIF_MESSAGE: i64 = 128;
 pub const NOTIF_MARK: i64 = 130;

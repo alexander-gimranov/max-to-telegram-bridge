@@ -14,8 +14,8 @@ pub use conn::{
 pub use error::{Error, Result};
 pub use models::{
     contact_error_kind, AddedContact, Attach, ChatFace, CodeChallenge, CodeStatus,
-    ContactErrorKind, ControlAttach, DeliveryMark, ForwardSource, Media, Message, ReadMark,
-    SpecialAttach, VideoTicket, VoiceTicket,
+    ContactErrorKind, ControlAttach, DeliveryMark, FileTicket, ForwardSource, Media, Message,
+    ReadMark, SpecialAttach, VideoTicket, VoiceTicket,
 };
 pub use profile::{new_device_id, Session};
 pub use store::{

@@ -95,6 +95,7 @@ pub enum SpecialAttach {
     File {
         name: String,
         size: i64,
+        file_id: Option<i64>,
     },
     Sticker {
         url: String,
@@ -137,6 +138,14 @@ pub enum Media {
         source_chat: Option<i64>,
         source_message: Option<i64>,
     },
+    /// A document. The bridge also keeps its card in `specials` as a fallback.
+    File {
+        file_id: i64,
+        name: String,
+        size: i64,
+        source_chat: Option<i64>,
+        source_message: Option<i64>,
+    },
 }
 
 #[derive(Debug, Clone)]
@@ -168,6 +177,12 @@ pub struct VideoTicket {
     pub url: String,
     pub video_id: i64,
     pub token: String,
+}
+
+#[derive(Debug, Clone)]
+pub struct FileTicket {
+    pub url: String,
+    pub file_id: i64,
 }
 
 impl User {
@@ -617,6 +632,7 @@ fn parse_special_item(item: &Value) -> Option<SpecialAttach> {
         Some("FILE") => Some(SpecialAttach::File {
             name: str_field(obj, "name").unwrap_or_default(),
             size: json_i64(obj.get("size")).unwrap_or(0),
+            file_id: json_i64(obj.get("fileId")),
         }),
         Some("STICKER") => Some(SpecialAttach::Sticker {
             url: str_field(obj, "url").unwrap_or_default(),
@@ -909,6 +925,13 @@ fn media_list(
                         source_message,
                     })
                 }
+                Some("FILE") => Some(Media::File {
+                    file_id: json_i64(obj.get("fileId"))?,
+                    name: str_field(obj, "name").unwrap_or_default(),
+                    size: json_i64(obj.get("size")).unwrap_or(0),
+                    source_chat,
+                    source_message,
+                }),
                 _ => None,
             }
         })
@@ -1836,7 +1859,8 @@ mod tests {
             "attaches": [{
                 "_type": "FILE",
                 "name": "notes.pdf",
-                "size": 2048
+                "size": 2048,
+                "fileId": 31
             }]
         }))
         .unwrap();
@@ -1845,6 +1869,17 @@ mod tests {
             vec![SpecialAttach::File {
                 name: "notes.pdf".into(),
                 size: 2048,
+                file_id: Some(31),
+            }]
+        );
+        assert_eq!(
+            message.media,
+            vec![Media::File {
+                file_id: 31,
+                name: "notes.pdf".into(),
+                size: 2048,
+                source_chat: None,
+                source_message: None,
             }]
         );
     }

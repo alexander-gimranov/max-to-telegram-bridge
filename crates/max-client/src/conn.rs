@@ -16,7 +16,8 @@ use crate::error::{Error, Result};
 use crate::frame::{
     decode_bin, encode_bin, json_i64, payload_error, request, AUTH, AUTH_LOGIN_CHECK_PASSWORD,
     AUTH_REQUEST, CHATS_LIST, CHAT_HISTORY, CHAT_INFO, CHAT_MARK, CMD_ERROR, CMD_EVENT,
-    CONTACT_ADD_BY_PHONE, CONTACT_INFO, LOGIN, MSG_DELIVERY, MSG_SEND, NOTIF_ATTACH, NOTIF_MARK,
+    CONTACT_ADD_BY_PHONE, CONTACT_INFO, FILE_DOWNLOAD, LOGIN, MSG_DELIVERY, MSG_SEND, NOTIF_ATTACH,
+    NOTIF_MARK,
     NOTIF_MESSAGE, PHOTO_UPLOAD, PING, SESSION_INIT, VIDEO_PLAY, VIDEO_UPLOAD,
 };
 use crate::models::{
@@ -135,6 +136,12 @@ enum Cmd {
         chat_id: i64,
         message_id: i64,
         video_id: i64,
+        reply: oneshot::Sender<Result<String>>,
+    },
+    FileDownload {
+        chat_id: i64,
+        message_id: i64,
+        file_id: i64,
         reply: oneshot::Sender<Result<String>>,
     },
     AddContact {
@@ -365,6 +372,26 @@ impl Client {
                 chat_id,
                 message_id,
                 video_id,
+                reply,
+            },
+        )
+        .await?;
+        wait_cmd(rx).await?
+    }
+
+    pub async fn file_download_url(
+        &self,
+        chat_id: i64,
+        message_id: i64,
+        file_id: i64,
+    ) -> Result<String> {
+        let (reply, rx) = oneshot::channel();
+        send_cmd(
+            &self.cmd_tx,
+            Cmd::FileDownload {
+                chat_id,
+                message_id,
+                file_id,
                 reply,
             },
         )
@@ -1092,6 +1119,33 @@ async fn run_once(
                         };
                         let _ = reply.send(result);
                     }
+                    Cmd::FileDownload {
+                        chat_id,
+                        message_id,
+                        file_id,
+                        reply,
+                    } => {
+                        let result = match roundtrip(
+                            &mut link,
+                            &mut pending,
+                            &mut voices,
+                            FILE_DOWNLOAD,
+                            json!({
+                                "chatId": chat_id,
+                                "messageId": message_id,
+                                "fileId": file_id,
+                            }),
+                            event_tx,
+                        )
+                        .await
+                        {
+                            Ok(payload) => file_download_url(&payload).ok_or_else(|| {
+                                Error::Protocol("MAX file download did not return a url".into())
+                            }),
+                            Err(err) => Err(err),
+                        };
+                        let _ = reply.send(result);
+                    }
                     Cmd::AddContact {
                         phone,
                         first_name,
@@ -1364,6 +1418,15 @@ fn video_play_url(payload: &Value) -> Option<String> {
         }
     });
     ranked.first().map(|(_, url)| (*url).to_owned())
+}
+
+fn file_download_url(payload: &Value) -> Option<String> {
+    payload
+        .get("url")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|url| !url.is_empty())
+        .map(str::to_owned)
 }
 
 fn voice_ticket(payload: &Value) -> Result<VoiceTicket> {
@@ -2042,6 +2105,16 @@ mod tests {
         assert!(matches!(slots.get(&7), Some(VoiceSlot::Ready)));
         assert_eq!(voice_ready_id(&json!({"videoId": "9"})), Some(9));
         assert_eq!(voice_ready_id(&json!({})), None);
+    }
+
+    #[test]
+    fn file_download_reads_the_url() {
+        assert_eq!(
+            file_download_url(&json!({"url": " https://fd.example/f ", "unsafe": false})),
+            Some("https://fd.example/f".into())
+        );
+        assert_eq!(file_download_url(&json!({"url": ""})), None);
+        assert_eq!(file_download_url(&json!({})), None);
     }
 
     #[test]

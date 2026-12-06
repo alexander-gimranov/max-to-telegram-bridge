@@ -2208,6 +2208,8 @@ async fn forward_max(
     }
     let mut caption_used_text = false;
     let mut photo_urls = Vec::new();
+    let trimmed: Message;
+    let mut message = message;
     if !message.media.is_empty() {
         let label = topic_label(chat_id, &face, topic_sender);
         let topic_caption = if !bold_prefix.is_empty() {
@@ -2229,6 +2231,7 @@ async fn forward_max(
         };
         let mut files = Vec::new();
         let mut deferred = None::<String>;
+        let mut delivered_files = Vec::new();
         for item in &message.media {
             if let Media::Photo { url } = item {
                 match download_photo(url).await {
@@ -2300,7 +2303,14 @@ async fn forward_max(
                     }
                     caption_left = false;
                     sent_any = true;
+                    if let Media::File { file_id, .. } = item {
+                        delivered_files.push(*file_id);
+                    }
                 }
+            }
+            if !delivered_files.is_empty() {
+                trimmed = without_file_cards(message, &delivered_files);
+                message = &trimmed;
             }
             if sent_any || message.text.is_empty() {
                 caption_used_text = sent_any && !message.text.trim().is_empty();
@@ -2444,6 +2454,15 @@ async fn forward_max(
         }
     }
     Ok(())
+}
+
+/// The message without the cards of files that went to Telegram as documents.
+fn without_file_cards(message: &Message, delivered: &[i64]) -> Message {
+    let mut trimmed = message.clone();
+    trimmed.specials.retain(|item| {
+        !matches!(item, SpecialAttach::File { file_id: Some(id), .. } if delivered.contains(id))
+    });
+    trimmed
 }
 
 async fn deliver_specials(
@@ -3322,6 +3341,19 @@ async fn send_telegram_media(
                 }
             }
         }
+        Media::File { name, .. } => {
+            telegram_file(
+                http,
+                &config.token,
+                "sendDocument",
+                fields,
+                "document",
+                &clean_file_name(name),
+                "application/octet-stream",
+                bytes,
+            )
+            .await?
+        }
         Media::Video { .. } => {
             // MAX marks many short square clips (including Telegram GIFs) as
             // videoType=1. Prefer animation so they stay rectangular in TG.
@@ -3807,11 +3839,12 @@ fn special_line(item: &SpecialAttach) -> Option<String> {
             }
             Some(line)
         }
-        SpecialAttach::File { name, size } => {
+        SpecialAttach::File { name, size, .. } => {
+            let name = shown_file_name(name);
             let name = if name.is_empty() {
                 text::FILE_CARD.to_owned()
             } else {
-                name.clone()
+                name
             };
             if *size > 0 {
                 Some(format!("{name}\n{}", file_size(*size)))
@@ -4065,26 +4098,75 @@ async fn download_media(
             source_message,
             ..
         } => {
-            let own_chat = message
-                .chat_id
-                .ok_or_else(|| "video chat is missing".to_owned())?;
-            let play_chat = (*source_chat).unwrap_or(own_chat);
-            let play_message = (*source_message).unwrap_or(message.id);
-            let url = match client
-                .video_play_url(play_chat, play_message, *video_id)
-                .await
-            {
-                Ok(url) => url,
-                Err(err) if play_chat != own_chat || play_message != message.id => client
-                    .video_play_url(own_chat, message.id, *video_id)
-                    .await
-                    .map_err(|fallback| {
-                        format!("video play failed: {err}; forward copy failed: {fallback}")
-                    })?,
-                Err(err) => return Err(err.to_string()),
-            };
+            let kind = AttachUrl::Video(*video_id);
+            let url = attach_url(client, message, *source_chat, *source_message, kind).await?;
             download_public(&url).await
         }
+        Media::File {
+            file_id,
+            source_chat,
+            source_message,
+            ..
+        } => {
+            let kind = AttachUrl::File(*file_id);
+            let url = attach_url(client, message, *source_chat, *source_message, kind).await?;
+            download_public(&url).await
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+enum AttachUrl {
+    Video(i64),
+    File(i64),
+}
+
+impl AttachUrl {
+    fn action(self) -> &'static str {
+        match self {
+            AttachUrl::Video(_) => "video play",
+            AttachUrl::File(_) => "file download",
+        }
+    }
+
+    async fn fetch(
+        self,
+        client: &Client,
+        chat_id: i64,
+        message_id: i64,
+    ) -> max_client::Result<String> {
+        match self {
+            AttachUrl::Video(id) => client.video_play_url(chat_id, message_id, id).await,
+            AttachUrl::File(id) => client.file_download_url(chat_id, message_id, id).await,
+        }
+    }
+}
+
+/// Forwarded media is asked for on its source message first, then on the copy.
+async fn attach_url(
+    client: &Client,
+    message: &Message,
+    source_chat: Option<i64>,
+    source_message: Option<i64>,
+    kind: AttachUrl,
+) -> Result<String, String> {
+    let own_chat = message
+        .chat_id
+        .ok_or_else(|| format!("{} chat is missing", kind.action()))?;
+    let chat_id = source_chat.unwrap_or(own_chat);
+    let message_id = source_message.unwrap_or(message.id);
+    match kind.fetch(client, chat_id, message_id).await {
+        Ok(url) => Ok(url),
+        Err(err) if chat_id != own_chat || message_id != message.id => kind
+            .fetch(client, own_chat, message.id)
+            .await
+            .map_err(|fallback| {
+                format!(
+                    "{} failed: {err}; forward copy failed: {fallback}",
+                    kind.action()
+                )
+            }),
+        Err(err) => Err(err.to_string()),
     }
 }
 
@@ -5250,7 +5332,24 @@ async fn handle_update(
         };
         bridge_note!("tg media {kind} file={file_id} video_type={video_type:?}");
     }
-    if text.is_empty() && photo_id.is_none() && voice.is_none() && video_clip.is_none() {
+    let document = if voice.is_none() && video_clip.is_none() {
+        inbound_document(message)
+    } else {
+        None
+    };
+    if let Some(document) = document {
+        bridge_note!(
+            "tg media document file={} size={:?}",
+            document.file_id,
+            document.file_size
+        );
+    }
+    if text.is_empty()
+        && photo_id.is_none()
+        && voice.is_none()
+        && video_clip.is_none()
+        && document.is_none()
+    {
         return Ok(());
     }
     let (chat_id, reply_to) = if config.mode == Mode::Thread {
@@ -5312,8 +5411,31 @@ async fn handle_update(
         }
         None => None,
     };
+    let document_file = match document {
+        Some(document) => match fetch_document(http, &config.token, document).await {
+            Ok(bytes) => Some((bytes, document_name(document))),
+            Err(err) => {
+                bridge_note!("document download failed: {err}");
+                post_status(
+                    http,
+                    config,
+                    from,
+                    message.thread_id,
+                    document_failure(&err),
+                )
+                .await;
+                None
+            }
+        },
+        None => None,
+    };
     let attaches = incoming_attaches(http, client, &config.token, photo_id.as_deref()).await;
-    if attaches.is_empty() && text.is_empty() && voice_file.is_none() && video_file.is_none() {
+    if attaches.is_empty()
+        && text.is_empty()
+        && voice_file.is_none()
+        && video_file.is_none()
+        && document_file.is_none()
+    {
         return Ok(());
     }
     let (sent, echo) = if let Some((bytes, duration_ms)) = voice_file {
@@ -5373,6 +5495,14 @@ async fn handle_update(
                 true,
             )
         }
+    } else if let Some((bytes, name)) = document_file {
+        let sent =
+            send_file_on_tcp(client, chat_id, &text, reply_to, &bytes, &name, attaches).await;
+        if let Err(err) = &sent {
+            bridge_note!("document send failed: {err}");
+            post_status(http, config, from, message.thread_id, document_failure(err)).await;
+        }
+        (sent, true)
     } else {
         (
             send_with_voice_retry(client, chat_id, &text, reply_to, attaches).await,
@@ -5447,6 +5577,71 @@ fn inbound_video(message: &TgMessage) -> Option<(&str, Option<i64>)> {
         .as_ref()
         .filter(|video| !video.file_id.is_empty())
         .map(|video| (video.file_id.as_str(), Some(0)))
+}
+
+fn inbound_document(message: &TgMessage) -> Option<&TgDocument> {
+    message
+        .document
+        .as_ref()
+        .filter(|document| !document.file_id.is_empty())
+}
+
+async fn fetch_document(
+    http: &Http,
+    token: &str,
+    document: &TgDocument,
+) -> Result<Vec<u8>, String> {
+    // The Bot API refuses getFile above 20 MB, so skip the round trip.
+    if document.file_size.unwrap_or(0) > MAX_MEDIA_BYTES as u64 {
+        return Err(media_size_error(MAX_MEDIA_BYTES + 1));
+    }
+    fetch_telegram_file(http, token, &document.file_id).await
+}
+
+/// File name for MAX: Telegram's name with header-breaking characters replaced.
+fn document_name(document: &TgDocument) -> String {
+    clean_file_name(document.file_name.as_deref().unwrap_or(""))
+}
+
+/// A file name that is safe inside a multipart header; "file" when empty.
+fn clean_file_name(raw: &str) -> String {
+    let name: String = shown_file_name(raw)
+        .chars()
+        .map(|ch| {
+            if ch.is_control() || matches!(ch, '"' | '\\' | '/' | ';') {
+                '_'
+            } else {
+                ch
+            }
+        })
+        .collect();
+    let name = name.trim();
+    if name.is_empty() {
+        "file".into()
+    } else {
+        name.to_owned()
+    }
+}
+
+/// A file name as people should read it. Drops outer quotes, and decodes UTF-8
+/// that MAX read as Latin-1: early uploads show up as "Ð\u{93}Ð¸...".
+fn shown_file_name(raw: &str) -> String {
+    let name = raw.trim().trim_matches('"').trim();
+    let latin: Option<Vec<u8>> = name.chars().map(|ch| u8::try_from(ch).ok()).collect();
+    match latin {
+        Some(bytes) if !bytes.is_ascii() => {
+            String::from_utf8(bytes).unwrap_or_else(|_| name.to_owned())
+        }
+        _ => name.to_owned(),
+    }
+}
+
+fn document_failure(err: &str) -> &'static str {
+    if err.contains("larger than 20 MB") || err.contains("too big") {
+        text::FILE_TOO_LARGE
+    } else {
+        text::FILE_NOT_SENT
+    }
 }
 
 fn largest_file_id(photos: &[PhotoSize]) -> Option<String> {
@@ -5988,6 +6183,86 @@ async fn send_video_note_on_tcp(
     Ok(sent)
 }
 
+/// File path (PyMax): op 87 → raw POST → NOTIF_ATTACH with fileId → FILE attach.
+async fn send_file_on_tcp(
+    client: &Client,
+    chat_id: i64,
+    text: &str,
+    reply_to: Option<i64>,
+    bytes: &[u8],
+    name: &str,
+    photos: Vec<Attach>,
+) -> Result<Option<i64>, String> {
+    let started = std::time::Instant::now();
+    bridge_note!("max file send bytes={}", bytes.len());
+    let mut link = client.open_voice().await.map_err(|err| err.to_string())?;
+    let ticket = link.ticket_file().await.map_err(|err| err.to_string())?;
+    let file_id = ticket.file_id;
+    upload_file(&ticket.url, bytes, name).await?;
+    bridge_note!(
+        "file uploaded file_id={file_id} ms={}",
+        started.elapsed().as_millis()
+    );
+    let ready = link
+        .wait_video_ready(file_id, Duration::from_secs(15))
+        .await
+        .map_err(|err| err.to_string())?;
+    bridge_note!(
+        "file ready={ready} file_id={file_id} ms={}",
+        started.elapsed().as_millis()
+    );
+    let sent = match link
+        .finish_file(chat_id, text, reply_to, file_id, &photos)
+        .await
+    {
+        Err(err) if voice_rejected(&err) => {
+            bridge_note!("file not ready yet, retrying: {err}");
+            tokio::time::sleep(Duration::from_secs(3)).await;
+            link.finish_file(chat_id, text, reply_to, file_id, &photos)
+                .await
+        }
+        other => other,
+    }
+    .map(|stamp| stamp.map(|(id, _)| id))
+    .map_err(|err| err.to_string())?;
+    bridge_note!(
+        "max file sent id={sent:?} ms={}",
+        started.elapsed().as_millis()
+    );
+    if sent.is_none() {
+        bridge_note!("max file send reply {}", link.last_reply());
+    }
+    Ok(sent)
+}
+
+async fn upload_file(url: &str, bytes: &[u8], name: &str) -> Result<(), String> {
+    if bytes.is_empty() || bytes.len() > MAX_MEDIA_BYTES {
+        return Err(media_size_error(bytes.len()));
+    }
+    let len = bytes.len();
+    bridge_note!("file upload bytes={len} place={}", upload_place(url));
+    // Multipart like a browser (and PyMax): the server reads the raw UTF-8
+    // name from the part. A bare Content-Disposition header is read as
+    // Latin-1, which garbles Cyrillic names.
+    let part = Part::bytes(bytes.to_vec())
+        .file_name(name.to_owned())
+        .mime_str("application/octet-stream")
+        .map_err(|_| "file upload failed".to_owned())?;
+    let response = post_https(url, "file upload failed", |builder| {
+        builder.multipart(Form::new().percent_encode_noop().part("file", part))
+    })
+    .await?;
+    let body = response
+        .text()
+        .await
+        .map_err(|_| "file upload failed".to_owned())?;
+    bridge_note!("file upload body {}", upload_body_note(&body));
+    if let Some(err) = upload_error(&body) {
+        return Err(err);
+    }
+    Ok(())
+}
+
 async fn upload_video(
     url: &str,
     video_id: i64,
@@ -6330,7 +6605,8 @@ async fn telegram_file(
             .file_name(filename.to_owned())
             .mime_str(mime)
             .map_err(|err| err.to_string())?;
-        let mut form = Form::new();
+        // Raw UTF-8 like a browser; the default percent-encoding shows as %D0%...
+        let mut form = Form::new().percent_encode_noop();
         for (key, value) in &fields {
             form = form.text(key.clone(), value.clone());
         }
@@ -6482,6 +6758,8 @@ struct TgMessage {
     video_note: Option<TgFile>,
     #[serde(default)]
     animation: Option<TgFile>,
+    #[serde(default)]
+    document: Option<TgDocument>,
     #[serde(default, rename = "message_thread_id")]
     thread_id: Option<i64>,
     #[serde(default, rename = "reply_to_message")]
@@ -6514,6 +6792,15 @@ struct TgVoice {
 #[derive(Debug, Deserialize)]
 struct TgFile {
     file_id: String,
+}
+
+#[derive(Debug, Deserialize)]
+struct TgDocument {
+    file_id: String,
+    #[serde(default)]
+    file_name: Option<String>,
+    #[serde(default)]
+    file_size: Option<u64>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -6810,6 +7097,7 @@ mod tests {
             animation: Some(TgFile {
                 file_id: "gif1".into(),
             }),
+            document: None,
             thread_id: None,
             reply_to: None,
         };
@@ -6826,10 +7114,94 @@ mod tests {
                 file_id: "note1".into(),
             }),
             animation: None,
+            document: None,
             thread_id: None,
             reply_to: None,
         };
         assert_eq!(inbound_video(&note), Some(("note1", Some(1))));
+    }
+
+    #[test]
+    fn document_name_keeps_unicode_and_drops_header_breakers() {
+        let named = |name: Option<&str>| TgDocument {
+            file_id: "doc".into(),
+            file_name: name.map(str::to_owned),
+            file_size: None,
+        };
+        assert_eq!(
+            document_name(&named(Some("Отчёт 2026.pdf"))),
+            "Отчёт 2026.pdf"
+        );
+        assert_eq!(
+            document_name(&named(Some("a\"b;c/d\r\n.pdf"))),
+            "a_b_c_d__.pdf"
+        );
+        assert_eq!(document_name(&named(Some("  "))), "file");
+        assert_eq!(document_name(&named(None)), "file");
+    }
+
+    #[test]
+    fn garbled_max_names_are_read_back_as_utf8() {
+        let original = "Гимранова-A0-2.pdf";
+        let garbled: String = original.bytes().map(char::from).collect();
+        assert_eq!(shown_file_name(&format!("\"{garbled}\"")), original);
+        assert_eq!(clean_file_name(&format!("\"{garbled}\"")), original);
+        assert_eq!(shown_file_name("café.pdf"), "café.pdf");
+        assert_eq!(shown_file_name("Отчёт.pdf"), "Отчёт.pdf");
+        assert_eq!(shown_file_name("\"notes.pdf\""), "notes.pdf");
+        assert_eq!(shown_file_name(""), "");
+    }
+
+    #[test]
+    fn delivered_files_drop_only_their_cards() {
+        let message = Message {
+            id: 1,
+            chat_id: Some(9),
+            sender: Some(5),
+            text: String::new(),
+            status: None,
+            cid: None,
+            reply_to: None,
+            forward: None,
+            control: None,
+            time: 1,
+            media: Vec::new(),
+            specials: vec![
+                SpecialAttach::File {
+                    name: "a.pdf".into(),
+                    size: 1,
+                    file_id: Some(7),
+                },
+                SpecialAttach::File {
+                    name: "b.pdf".into(),
+                    size: 1,
+                    file_id: Some(8),
+                },
+                SpecialAttach::Sticker { url: String::new() },
+            ],
+        };
+        let trimmed = without_file_cards(&message, &[7]);
+        assert_eq!(trimmed.specials.len(), 2);
+        assert!(matches!(
+            &trimmed.specials[0],
+            SpecialAttach::File {
+                file_id: Some(8),
+                ..
+            }
+        ));
+    }
+
+    #[test]
+    fn document_failure_names_the_size_limit() {
+        assert_eq!(
+            document_failure("media is larger than 20 MB"),
+            text::FILE_TOO_LARGE
+        );
+        assert_eq!(
+            document_failure("telegram getFile failed: Bad Request: file is too big"),
+            text::FILE_TOO_LARGE
+        );
+        assert_eq!(document_failure("file upload failed"), text::FILE_NOT_SENT);
     }
 
     #[test]
@@ -6844,6 +7216,7 @@ mod tests {
             video: None,
             video_note: None,
             animation: None,
+            document: None,
             thread_id: Some(3),
             reply_to: None,
         };
@@ -6858,6 +7231,7 @@ mod tests {
             video: None,
             video_note: None,
             animation: None,
+            document: None,
             thread_id: Some(3),
             reply_to: Some(Reply {
                 message_id: 3,
@@ -6875,6 +7249,7 @@ mod tests {
             video: None,
             video_note: None,
             animation: None,
+            document: None,
             thread_id: Some(3),
             reply_to: Some(Reply {
                 message_id: 3,
@@ -6892,6 +7267,7 @@ mod tests {
             video: None,
             video_note: None,
             animation: None,
+            document: None,
             thread_id: Some(3),
             reply_to: Some(Reply {
                 message_id: 8,
@@ -7241,6 +7617,7 @@ mod tests {
             video: None,
             video_note: None,
             animation: None,
+            document: None,
             thread_id: Some(40),
             reply_to: Some(Reply {
                 message_id: 40,
@@ -7258,6 +7635,7 @@ mod tests {
             video: None,
             video_note: None,
             animation: None,
+            document: None,
             thread_id: Some(3),
             reply_to: None,
         };

@@ -66,6 +66,8 @@ mod lang {
     pub const CONTACT_EXISTS: &str = "This contact is already saved.";
     pub const CONTACT_MISSING: &str = "This number is not in MAX.";
     pub const CONTACT_PRIVACY: &str = "This person accepts messages only from their contacts.";
+    pub const FILE_TOO_LARGE: &str = "The file is larger than 20 MB, so it was not sent to MAX.";
+    pub const FILE_NOT_SENT: &str = "The file was not sent to MAX. Try again.";
     pub const CONTACTS_NEED_SESSION: &str = "MAX is not signed in.";
     pub const CONTACTS_PAGE_ERROR: &str = "The contacts page did not respond.";
     pub const CONTACT_CARD: &str = "Contact";
@@ -154,6 +156,8 @@ mod lang {
     pub const CONTACT_EXISTS: &str = "Контакт уже в книге.";
     pub const CONTACT_MISSING: &str = "Этого номера нет в MAX.";
     pub const CONTACT_PRIVACY: &str = "Этот человек принимает сообщения только от своих контактов.";
+    pub const FILE_TOO_LARGE: &str = "Файл больше 20 МБ, поэтому он не отправлен в MAX.";
+    pub const FILE_NOT_SENT: &str = "Файл не отправлен в MAX. Попробуйте ещё раз.";
     pub const CONTACTS_NEED_SESSION: &str = "Вход в MAX не выполнен.";
     pub const CONTACTS_PAGE_ERROR: &str = "Страница контактов не ответила.";
     pub const CONTACT_CARD: &str = "Контакт";
