@@ -59,6 +59,7 @@ const TELEGRAM_CALL_SECS: u64 = 15;
 // Photo and video uploads outlive a normal Bot API call.
 const TELEGRAM_FILE_SECS: u64 = 300;
 const TELEGRAM_CONNECT_SECS: u64 = 10;
+const TELEGRAM_CONFLICT: &str = "telegram getUpdates returned 409 Conflict";
 const ERROR_ALERT: u64 = 100;
 // Telegram bots may only set reactions from the Bot API allowlist.
 const REACT_SENT: &str = "⚡";
@@ -332,7 +333,7 @@ fn prepare_bridge_logs() -> Result<(), String> {
 }
 
 fn record_telegram_poll_error(detail: &str) {
-    if detail.contains("409") {
+    if detail.contains(TELEGRAM_CONFLICT) {
         let now = unix_secs();
         let prev = TELEGRAM_409_LOGGED.load(Ordering::Relaxed);
         if now.saturating_sub(prev) < 60 {
@@ -5611,10 +5612,12 @@ async fn telegram_poll_loop(
     }
 }
 
+// Match the status text poll_telegram writes, not bare digits: the error text
+// carries the request URL, and an offset such as 606502009 contains "502".
 fn error_pause(err: &str) -> u64 {
-    if err.contains("409") {
+    if err.contains(TELEGRAM_CONFLICT) {
         30
-    } else if err.contains("502") {
+    } else if err.contains("getUpdates returned 502") {
         5
     } else {
         3
@@ -5687,15 +5690,18 @@ async fn poll_telegram(http: &Http, token: &str, offset: i64) -> Result<Vec<Upda
         .await
         .map_err(http_failure)?;
     let status = response.status();
-    let body: Value = response.json().await.map_err(http_failure)?;
+    // Check the status first: a 502 from a proxy has an HTML body, not JSON.
     if status.as_u16() == 409 {
-        return Err(
-            "telegram getUpdates returned 409 Conflict: another bridge is already polling this bot"
-                .into(),
-        );
+        return Err(format!(
+            "{TELEGRAM_CONFLICT}: another bridge is already polling this bot"
+        ));
     }
-    if !status.is_success() || body.get("ok").and_then(Value::as_bool) != Some(true) {
+    if !status.is_success() {
         return Err(format!("telegram getUpdates returned {status}"));
+    }
+    let body: Value = response.json().await.map_err(http_failure)?;
+    if body.get("ok").and_then(Value::as_bool) != Some(true) {
+        return Err(format!("telegram getUpdates returned {status} with ok=false"));
     }
     let updates = serde_json::from_value(body.get("result").cloned().unwrap_or(json!([])))
         .map_err(|err| err.to_string())?;
@@ -6588,6 +6594,19 @@ fn pending_out_chats(receipts: &Receipts) -> Vec<i64> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn poll_pause_ignores_status_digits_in_url() {
+        let connect = "error sending request for url (https://api.telegram.org/bot…/getUpdates?timeout=25&offset=606502009): tcp connect error: deadline has elapsed";
+        assert_eq!(error_pause(connect), 3);
+        let conflict_digits = "error sending request for url (https://api.telegram.org/bot…/getUpdates?offset=1409): timed out";
+        assert_eq!(error_pause(conflict_digits), 3);
+        assert_eq!(error_pause("telegram getUpdates returned 502 Bad Gateway"), 5);
+        assert_eq!(
+            error_pause(&format!("{TELEGRAM_CONFLICT}: another bridge is already polling this bot")),
+            30
+        );
+    }
 
     #[test]
     fn a_forward_uses_the_original_sender_as_its_header() {
