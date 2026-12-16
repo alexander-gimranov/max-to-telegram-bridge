@@ -59,6 +59,7 @@ const TELEGRAM_CALL_SECS: u64 = 15;
 // Photo and video uploads outlive a normal Bot API call.
 const TELEGRAM_FILE_SECS: u64 = 300;
 const TELEGRAM_CONNECT_SECS: u64 = 10;
+const TELEGRAM_BACKOFF_MAX_SECS: u64 = 30;
 const TELEGRAM_CONFLICT: &str = "telegram getUpdates returned 409 Conflict";
 const ERROR_ALERT: u64 = 100;
 // Telegram bots may only set reactions from the Bot API allowlist.
@@ -5758,16 +5759,18 @@ async fn telegram_poll_loop(
             }
         }
     };
+    let mut failures: u32 = 0;
     loop {
         note_telegram();
         let offset = *offset_rx.borrow_and_update();
         let polled = poll_telegram(&http, &token, offset).await;
         let failed = polled.is_err();
         winrunner_events::set_telegram_connected(!failed);
+        failures = if failed { failures.saturating_add(1) } else { 0 };
         let pause = polled
             .as_ref()
             .err()
-            .map(|err| error_pause(err))
+            .map(|err| backoff_pause(error_pause(err), failures))
             .unwrap_or(0);
         let advanced = polled
             .as_ref()
@@ -5823,6 +5826,14 @@ fn error_pause(err: &str) -> u64 {
     } else {
         3
     }
+}
+
+// Double the pause after each repeated failure, up to TELEGRAM_BACKOFF_MAX_SECS.
+// The first retry keeps the base pause, and a successful poll resets the count.
+fn backoff_pause(base: u64, failures: u32) -> u64 {
+    let doublings = failures.saturating_sub(1).min(5);
+    base.saturating_mul(1 << doublings)
+        .min(TELEGRAM_BACKOFF_MAX_SECS.max(base))
 }
 
 async fn telegram_http() -> Result<Http, String> {
@@ -6887,6 +6898,14 @@ fn pending_out_chats(receipts: &Receipts) -> Vec<i64> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn poll_backoff_doubles_up_to_the_cap() {
+        let steps: Vec<u64> = (1..=6).map(|n| backoff_pause(3, n)).collect();
+        assert_eq!(steps, [3, 6, 12, 24, 30, 30]);
+        assert_eq!(backoff_pause(30, 4), 30);
+        assert_eq!(backoff_pause(5, 1), 5);
+    }
 
     #[test]
     fn poll_pause_ignores_status_digits_in_url() {
