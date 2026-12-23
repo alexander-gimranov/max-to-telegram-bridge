@@ -832,6 +832,8 @@ struct Outbox {
     tries: HashMap<i64, u32>,
     wait_until: HashMap<i64, u64>,
     history: HashMap<(i64, i64), bool>,
+    /// The newest peer read mark of each chat whose history is loading.
+    read_marks: HashMap<i64, i64>,
 }
 
 async fn sync_controls(
@@ -1559,19 +1561,7 @@ async fn resync_out_receipts(
     me: i64,
 ) -> Result<(), String> {
     for chat_id in pending_out_chats(receipts) {
-        let marks = match client.chat_peer_marks(chat_id).await {
-            Ok(marks) => marks,
-            Err(err) => {
-                bridge_note!("chat marks failed for {chat_id}: {err}");
-                continue;
-            }
-        };
-        let peer_mark = marks
-            .iter()
-            .filter(|(user, _)| **user != me)
-            .map(|(_, mark)| *mark)
-            .max()
-            .unwrap_or(0);
+        let peer_mark = peer_read_mark(client, chat_id, me).await;
         if peer_mark <= 0 {
             continue;
         }
@@ -1591,6 +1581,98 @@ async fn resync_out_receipts(
         }
     }
     Ok(())
+}
+
+/// The newest read mark of anyone else in the chat, or 0 when there is none.
+async fn peer_read_mark(client: &Client, chat_id: i64, me: i64) -> i64 {
+    match client.chat_peer_marks(chat_id).await {
+        Ok(marks) => marks
+            .iter()
+            .filter(|(user, _)| **user != me)
+            .map(|(_, mark)| *mark)
+            .max()
+            .unwrap_or(0),
+        Err(err) => {
+            bridge_note!("chat marks failed for {chat_id}: {err}");
+            0
+        }
+    }
+}
+
+/// Whether a history copy of this message shows a status. Saved messages
+/// (chat 0) have no reader, and system events have no author.
+fn has_history_status(message: &Message, me: Option<i64>) -> bool {
+    message.control.is_none()
+        && message.chat_id.is_some_and(|id| id != 0)
+        && me.is_some_and(|id| message.sender == Some(id))
+}
+
+/// The receipt for a history copy. A saved status never moves backward.
+fn history_receipt(
+    previous: Option<&OutReceipt>,
+    tg_chat: i64,
+    tg_message: i64,
+    max_chat: i64,
+    time: i64,
+    peer_mark: i64,
+) -> OutReceipt {
+    let mut receipt = OutReceipt {
+        tg_chat,
+        tg_message,
+        max_chat,
+        time,
+        status: previous.map(|item| item.status).unwrap_or_default(),
+    };
+    if time > 0 && time <= peer_mark {
+        raise_out_status(&mut receipt, ReceiptStatus::Read);
+    }
+    receipt
+}
+
+/// Puts the status reaction on the Telegram copy of the user's own message.
+async fn track_history_status(
+    config: &Config,
+    http: &Http,
+    links: &Links,
+    receipts: &mut Receipts,
+    outbox: &Outbox,
+    message: &Message,
+    me: Option<i64>,
+) {
+    if !has_history_status(message, me) {
+        return;
+    }
+    let Some(chat_id) = message.chat_id else {
+        return;
+    };
+    let Some(tg_message) = links.max.get(&message.id).copied() else {
+        return;
+    };
+    // `links` holds the copy sent to the last allowed user, so use that chat.
+    let Some(tg_chat) = config.allowed.last().copied() else {
+        return;
+    };
+    let previous = receipts.out.get(&message.id);
+    let peer_mark = outbox.read_marks.get(&chat_id).copied().unwrap_or(0);
+    let receipt = history_receipt(
+        previous,
+        tg_chat,
+        tg_message,
+        chat_id,
+        message.time,
+        peer_mark,
+    );
+    if previous
+        .is_some_and(|item| item.tg_message == receipt.tg_message && item.status == receipt.status)
+    {
+        return;
+    }
+    let emoji = status_emoji(receipt.status);
+    receipts.out.insert(message.id, receipt);
+    config.store.save_receipts(receipts);
+    if let Err(err) = set_reaction(http, &config.token, tg_chat, tg_message, emoji).await {
+        bridge_note!("reaction failed: {err}");
+    }
 }
 
 async fn handle_read_reaction(
@@ -1905,6 +1987,10 @@ async fn flush_outbox(
                     winrunner_events::flow_clear();
                     pop_head(outbox, lane, head.id);
                     mark_seen(seen, &config.store, &head);
+                    if history {
+                        track_history_status(config, http, links, receipts, outbox, &head, me)
+                            .await;
+                    }
                     sent += 1;
                     progressed = true;
                 }
@@ -3047,7 +3133,7 @@ async fn set_reaction(
     message_id: i64,
     emoji: &str,
 ) -> Result<(), String> {
-    telegram(
+    telegram_with_retry(
         http,
         token,
         "setMessageReaction",
@@ -3058,7 +3144,6 @@ async fn set_reaction(
         }),
     )
     .await
-    .map(|_| ())
 }
 
 async fn send_media(
@@ -4510,9 +4595,9 @@ async fn wipe_bot_chat(
         note_telegram();
         // deleteMessages skips ids that are already gone; fall back to one by one only
         // when the batch call itself fails.
-        if delete_with_retry(
+        if telegram_with_retry(
             http,
-            config,
+            &config.token,
             "deleteMessages",
             json!({"chat_id": tg_user, "message_ids": chunk}),
         )
@@ -4520,9 +4605,9 @@ async fn wipe_bot_chat(
         .is_err()
         {
             for message_id in chunk {
-                let _ = delete_with_retry(
+                let _ = telegram_with_retry(
                     http,
-                    config,
+                    &config.token,
                     "deleteMessage",
                     json!({"chat_id": tg_user, "message_id": message_id}),
                 )
@@ -4562,16 +4647,16 @@ async fn wipe_bot_chat(
 /// Telegram's limit for one `deleteMessages` call.
 const DELETE_BATCH: usize = 100;
 
-/// Calls a delete method, waiting out up to two rate limits.
-async fn delete_with_retry(
+/// Calls a method, waiting out up to two rate limits.
+async fn telegram_with_retry(
     http: &Http,
-    config: &Config,
+    token: &str,
     method: &str,
     body: Value,
 ) -> Result<(), String> {
     let mut attempt = 0;
     loop {
-        match telegram(http, &config.token, method, body.clone()).await {
+        match telegram(http, token, method, body.clone()).await {
             Ok(_) => return Ok(()),
             Err(err) => {
                 if let Some(wait) = retry_after(&err) {
@@ -4714,10 +4799,20 @@ async fn load_topic_history(
             rewrite = true;
         }
     }
+    if let Some(me) = me {
+        if history
+            .iter()
+            .any(|item| has_history_status(item, Some(me)))
+        {
+            let mark = peer_read_mark(client, chat_id, me).await;
+            outbox.read_marks.insert(chat_id, mark);
+        }
+    }
     let mut owned = chat_queued(outbox, config.mode, chat_id);
     for message in &history {
         beat();
         if !rewrite && links.max.contains_key(&message.id) {
+            track_history_status(config, http, links, receipts, outbox, message, me).await;
             continue;
         }
         let mut outgoing = message.clone();
@@ -7409,6 +7504,31 @@ mod tests {
             },
         );
         assert_eq!(pending_out_chats(&receipts), vec![55, 77]);
+    }
+
+    #[test]
+    fn only_own_chat_messages_get_a_history_status() {
+        let mut message = sample(1, 10);
+        assert!(has_history_status(&message, Some(8)));
+        assert!(!has_history_status(&message, Some(7)));
+        assert!(!has_history_status(&message, None));
+        message.chat_id = Some(0);
+        assert!(!has_history_status(&message, Some(8)));
+    }
+
+    #[test]
+    fn history_status_follows_the_read_mark_and_never_drops() {
+        let unread = history_receipt(None, 1, 2, 3, 20, 10);
+        assert_eq!(unread.status, ReceiptStatus::Sent);
+        let read = history_receipt(None, 1, 2, 3, 10, 10);
+        assert_eq!(read.status, ReceiptStatus::Read);
+        let arrived = OutReceipt {
+            status: ReceiptStatus::Arrived,
+            ..unread
+        };
+        let kept = history_receipt(Some(&arrived), 1, 9, 3, 20, 10);
+        assert_eq!(kept.status, ReceiptStatus::Arrived);
+        assert_eq!(kept.tg_message, 9);
     }
 
     #[test]

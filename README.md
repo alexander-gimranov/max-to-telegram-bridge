@@ -121,6 +121,8 @@ Telegram bots cannot show native delivery ticks. The bridge uses reactions on yo
 
 On an inbound message from MAX, add the 👀 reaction in Telegram to mark that message read in MAX. The bridge does not mark MAX messages read automatically when it forwards them.
 
+A history load adds ⚡ or 👀 to your own messages, including copies from earlier loads. The bridge can't read past deliveries from MAX, so a loaded message can't show 👍 unless the bridge saved that status before. Messages in saved messages get no status.
+
 After a MAX reconnect, the bridge refreshes pending outbound statuses from chat read watermarks and retries any queued mark-read actions.
 
 Optional path: `MAX_RECEIPTS_PATH` (default `var/receipts.json`).
