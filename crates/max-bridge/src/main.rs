@@ -1652,10 +1652,10 @@ async fn track_history_status(
     let Some(tg_chat) = config.allowed.last().copied() else {
         return;
     };
-    let previous = receipts.out.get(&message.id);
+    let previous = receipts.out.get(&message.id).cloned();
     let peer_mark = outbox.read_marks.get(&chat_id).copied().unwrap_or(0);
     let receipt = history_receipt(
-        previous,
+        previous.as_ref(),
         tg_chat,
         tg_message,
         chat_id,
@@ -1663,6 +1663,7 @@ async fn track_history_status(
         peer_mark,
     );
     if previous
+        .as_ref()
         .is_some_and(|item| item.tg_message == receipt.tg_message && item.status == receipt.status)
     {
         return;
@@ -1672,6 +1673,12 @@ async fn track_history_status(
     config.store.save_receipts(receipts);
     if let Err(err) = set_reaction(http, &config.token, tg_chat, tg_message, emoji).await {
         bridge_note!("reaction failed: {err}");
+        // Forget the unshown status, so the next history load sends it again.
+        match previous {
+            Some(previous) => receipts.out.insert(message.id, previous),
+            None => receipts.out.remove(&message.id),
+        };
+        config.store.save_receipts(receipts);
     }
 }
 
@@ -4647,7 +4654,8 @@ async fn wipe_bot_chat(
 /// Telegram's limit for one `deleteMessages` call.
 const DELETE_BATCH: usize = 100;
 
-/// Calls a method, waiting out up to two rate limits.
+/// Calls a method. Waits out up to two rate limits, and tries up to two more
+/// Telegram addresses if the connection fails.
 async fn telegram_with_retry(
     http: &Http,
     token: &str,
@@ -4655,8 +4663,10 @@ async fn telegram_with_retry(
     body: Value,
 ) -> Result<(), String> {
     let mut attempt = 0;
+    let mut reconnects = 0;
+    let mut fresh = None;
     loop {
-        match telegram(http, token, method, body.clone()).await {
+        match telegram(fresh.as_ref().unwrap_or(http), token, method, body.clone()).await {
             Ok(_) => return Ok(()),
             Err(err) => {
                 if let Some(wait) = retry_after(&err) {
@@ -4670,6 +4680,12 @@ async fn telegram_with_retry(
                         .await;
                         continue;
                     }
+                }
+                // The request never reached Telegram, so it's safe to repeat.
+                if err.contains("client error (Connect)") && reconnects < 2 {
+                    reconnects += 1;
+                    fresh = Some(telegram_http().await?);
+                    continue;
                 }
                 return Err(err);
             }
