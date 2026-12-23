@@ -1,8 +1,9 @@
 mod auth_http;
+mod staging;
 mod text;
 mod winrunner_events;
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::env;
 use std::fs;
 use std::fs::OpenOptions;
@@ -49,6 +50,46 @@ const MAX_MEDIA_BYTES: usize = 20 * 1024 * 1024;
 const PHOTO_DOWNLOAD_TRIES: u32 = 3;
 // Chat mode copies every MAX chat into one Telegram chat, so those messages share one lane.
 const SHARED_LANE: i64 = i64::MIN;
+/// In group mode, `flush_outbox` sends at most this many messages for each call.
+const GROUP_FLUSH_BUDGET: usize = 5;
+/// Telegram accepts 20 messages a minute in a group, so history goes at this pace.
+const GROUP_HISTORY_PACE_SECS: u64 = 3;
+/// In group mode, only this many of the newest history messages of a chat get a status
+/// reaction, because each reaction is one more call to the group.
+const GROUP_HISTORY_STATUS_TAIL: usize = 10;
+
+/// When the next group history call can go. Every call to the group moves it forward.
+static GROUP_NEXT_SLOT: AtomicU64 = AtomicU64::new(0);
+
+tokio::task_local! {
+    /// Set while the bridge sends something that must not make a sound.
+    static SILENT: bool;
+}
+
+/// Whether this call sends a message that must not make a sound.
+fn sends_silently(method: &str) -> bool {
+    method.starts_with("send") && SILENT.try_with(|silent| *silent).unwrap_or(false)
+}
+
+/// The pace clock after one more call to the group.
+fn next_group_slot(slot: u64, now: u64) -> u64 {
+    slot.max(now).saturating_add(GROUP_HISTORY_PACE_SECS)
+}
+
+/// Counts a call that changes a group against the group limit. Only a group has a
+/// negative chat id, and read methods don't count.
+fn note_group_call(method: &str, chat_id: Option<i64>) {
+    if method.starts_with("get") || !chat_id.is_some_and(|id| id < 0) {
+        return;
+    }
+    let now = unix_secs();
+    let slot = GROUP_NEXT_SLOT.load(Ordering::Relaxed);
+    GROUP_NEXT_SLOT.store(next_group_slot(slot, now), Ordering::Relaxed);
+}
+/// Keys of the values that the bridge keeps in the store.
+const SETTING_DESTINATION: &str = "tg_destination";
+const SETTING_COMMANDS_TOPIC: &str = "tg_commands_topic";
+const SETTING_GROUP_PANEL: &str = "tg_group_panel";
 const SENDER_GAP: &str = "\u{2003}\u{2003}";
 const STALL_AFTER_SECS: u64 = 180;
 // getUpdates must keep a positive long-poll timeout. Zero is short polling, for testing only.
@@ -514,10 +555,20 @@ struct Config {
     token: String,
     allowed: Vec<i64>,
     mode: Mode,
+    /// The forum group that receives the MAX chats. `None` uses the private chats.
+    group: Option<i64>,
     store: Arc<Store>,
 }
 
 impl Config {
+    /// The chats that receive MAX messages and hold their topics.
+    fn destinations(&self) -> &[i64] {
+        match &self.group {
+            Some(group) => std::slice::from_ref(group),
+            None => &self.allowed,
+        }
+    }
+
     fn load() -> Result<Self, String> {
         let mut file_values = read_env_file(&env_path());
         let token = env::var("TELEGRAM_BOT_TOKEN")
@@ -543,15 +594,41 @@ impl Config {
             .or_else(|| file_values.remove("MODE"))
             .unwrap_or_default();
         let mode = parse_mode(&mode_raw)?;
+        let group_raw = env::var("TELEGRAM_GROUP_ID")
+            .ok()
+            .filter(|value| !value.is_empty())
+            .or_else(|| file_values.remove("TELEGRAM_GROUP_ID"))
+            .unwrap_or_default();
+        let group = parse_group_id(&group_raw, mode)?;
         let db_path = data_path("MAX_DB_PATH", "max.db");
         let store = Arc::new(Store::open(&db_path).map_err(|err| err.to_string())?);
         Ok(Config {
             token,
             allowed,
             mode,
+            group,
             store,
         })
     }
+}
+
+fn parse_group_id(raw: &str, mode: Mode) -> Result<Option<i64>, String> {
+    let raw = raw.trim();
+    if raw.is_empty() {
+        return Ok(None);
+    }
+    let group: i64 = raw
+        .parse()
+        .map_err(|_| format!("TELEGRAM_GROUP_ID is not a number: {raw}"))?;
+    if group >= 0 {
+        return Err(format!(
+            "TELEGRAM_GROUP_ID must be a group ID, which is negative: {raw}"
+        ));
+    }
+    if mode != Mode::Thread {
+        return Err("TELEGRAM_GROUP_ID requires MODE=Thread.".to_owned());
+    }
+    Ok(Some(group))
 }
 
 fn parse_mode(raw: &str) -> Result<Mode, String> {
@@ -726,7 +803,7 @@ async fn refuse_history(
 ) {
     bridge_note!("history refused while MAX is {link:?}");
     sync_controls(http, config, link, panels).await;
-    post_status(
+    let _ = post_status(
         http,
         config,
         tg_user,
@@ -771,6 +848,44 @@ fn mini_app_button(link: LinkState) -> Value {
         "text": label,
         "web_app": {"url": auth_http::MINI_APP_URL}
     })
+}
+
+fn is_cleanup_command(text: &str) -> bool {
+    let text = text.trim().to_lowercase();
+    text == "/cleanup" || text.starts_with("/cleanup@")
+}
+
+/// The private panel. In group mode, the history buttons are on the group panel.
+fn private_panel_markup(link: LinkState, grouped: bool, old_topics: bool) -> Value {
+    if !grouped {
+        return panel_markup(link);
+    }
+    let mut rows = vec![json!([mini_app_button(link)])];
+    if old_topics {
+        rows.push(json!([{"text": text::DELETE_OLD_TOPICS, "callback_data": "cleanup"}]));
+    }
+    json!({"inline_keyboard": rows})
+}
+
+/// The group panel. Telegram refuses mini app buttons in groups.
+fn group_panel_markup(link: LinkState) -> Value {
+    match link {
+        LinkState::Off | LinkState::Connecting => json!({"inline_keyboard": []}),
+        LinkState::Ready => json!({
+            "inline_keyboard": [
+                [{"text": text::LOAD_HISTORY, "callback_data": "history"}],
+                [{"text": text::RELOAD_HISTORY, "callback_data": "reread"}],
+                [{"text": text::SIGN_OUT, "callback_data": "logout"}]
+            ]
+        }),
+    }
+}
+
+fn group_panel_text(link: LinkState) -> &'static str {
+    match link {
+        LinkState::Ready => text::PANEL_READY,
+        LinkState::Off | LinkState::Connecting => text::GROUP_PANEL_SIGN_IN,
+    }
 }
 
 fn panel_markup(link: LinkState) -> Value {
@@ -831,9 +946,115 @@ struct Outbox {
     lanes: HashMap<i64, Vec<Message>>,
     tries: HashMap<i64, u32>,
     wait_until: HashMap<i64, u64>,
+    /// Queued history messages. `true` sends one without a sound.
     history: HashMap<(i64, i64), bool>,
     /// The newest peer read mark of each chat whose history is loading.
     read_marks: HashMap<i64, i64>,
+    /// Group mode: history is paced, live messages go first, and a rate limit pauses
+    /// every lane, because all lanes share the group limit.
+    grouped: bool,
+    paused_until: u64,
+    history_after: u64,
+    /// MAX chats, with contact names, that need a topic (group mode).
+    wanted_topics: Vec<(i64, String)>,
+    /// History results to post after the queued history is sent (group mode).
+    done_notes: Vec<DoneNote>,
+    /// Sent history messages that get their status reaction after the load (group mode).
+    waiting_statuses: VecDeque<Message>,
+    /// Whether the history being queued is a reload, which makes no sound.
+    reread: bool,
+    /// Media of queued messages that is already in Telegram, so a retry skips it.
+    sent_media: HashSet<SentMedia>,
+    /// Group mode: history that goes through the private chat.
+    staging: staging::Staging,
+}
+
+/// Telegram chat, MAX chat, MAX message, and the position of the media in the message.
+type SentMedia = (i64, i64, i64, usize);
+
+struct DoneNote {
+    /// The MAX chat of a one-chat load. `None` is a load of all chats.
+    chat: Option<i64>,
+    text: &'static str,
+}
+
+impl Outbox {
+    fn clear_queued(&mut self) {
+        *self = Outbox {
+            grouped: self.grouped,
+            staging: std::mem::take(&mut self.staging).discarded(),
+            ..Outbox::default()
+        };
+    }
+
+    /// The time before which group mode doesn't send this lane.
+    fn group_hold(&self, queue: &[Message]) -> u64 {
+        if !self.grouped {
+            return 0;
+        }
+        // A staged message has its own pace, because it goes to the private chat.
+        let paced = queue
+            .first()
+            .is_some_and(|head| self.is_history(head) && !staging::stages(self, head));
+        let pace = if paced { self.history_after } else { 0 };
+        self.paused_until.max(pace)
+    }
+
+    fn is_history(&self, message: &Message) -> bool {
+        message
+            .chat_id
+            .is_some_and(|chat_id| self.history.contains_key(&(chat_id, message.id)))
+    }
+
+    /// Whether the history message that the lane just sent gets a status reaction.
+    /// `chat_queued` isn't used here, because it also counts live messages.
+    fn shows_history_status(&self, lane: i64) -> bool {
+        if !self.grouped {
+            return true;
+        }
+        let left = self.lanes.get(&lane).map_or(0, |queue| {
+            queue.iter().filter(|item| self.is_history(item)).count()
+        });
+        left < GROUP_HISTORY_STATUS_TAIL
+    }
+
+    /// Makes history wait for the calls that the bridge made to the group.
+    fn sync_group_pace(&mut self) {
+        if self.grouped {
+            let slot = GROUP_NEXT_SLOT.load(Ordering::Relaxed);
+            self.history_after = self.history_after.max(slot);
+        }
+    }
+
+    /// When the next status that waits for the load can go. `None` while
+    /// history is still loading.
+    fn after_load_ready_at(&self) -> Option<u64> {
+        (!self.waiting_statuses.is_empty() && !self.history_pending(None))
+            .then(|| self.paused_until.max(self.history_after))
+    }
+
+    /// Keeps the newest peer read mark, for the statuses that are still waiting.
+    fn note_read_mark(&mut self, mark: &max_client::ReadMark, me: Option<i64>) {
+        if mark.user_id.is_some() && mark.user_id == me {
+            return;
+        }
+        if let Some(known) = self.read_marks.get_mut(&mark.chat_id) {
+            *known = (*known).max(mark.mark);
+        }
+    }
+
+    fn history_pending(&self, chat: Option<i64>) -> bool {
+        match chat {
+            Some(chat) => {
+                self.history.keys().any(|(id, _)| *id == chat) || self.staging.holds(chat)
+            }
+            None => {
+                !self.history.is_empty()
+                    || !self.wanted_topics.is_empty()
+                    || self.staging.staged().next().is_some()
+            }
+        }
+    }
 }
 
 async fn sync_controls(
@@ -842,10 +1063,29 @@ async fn sync_controls(
     link: LinkState,
     panels: &mut HashMap<i64, i64>,
 ) {
-    let text = panel_text(link);
-    let markup = panel_markup(link);
-    let commands = command_list(link);
+    let grouped = config.group.is_some();
+    let text = if grouped && link == LinkState::Ready {
+        text::GROUP_PRIVATE_READY
+    } else {
+        panel_text(link)
+    };
+    let topics = if grouped {
+        config.store.load_topics()
+    } else {
+        HashMap::new()
+    };
     for user_id in &config.allowed {
+        let old_topics = grouped && has_topics(&topics, *user_id);
+        let markup = private_panel_markup(link, grouped, old_topics);
+        let mut commands = command_list(link);
+        if old_topics {
+            if let Some(list) = commands.as_array_mut() {
+                list.push(json!({
+                    "command": "cleanup",
+                    "description": text::DELETE_OLD_TOPICS.to_lowercase(),
+                }));
+            }
+        }
         if let Err(err) = telegram(
             http,
             &config.token,
@@ -874,6 +1114,7 @@ async fn sync_controls(
             .await
             {
                 Ok(_) => continue,
+                Err(err) if grouped && not_modified(&err) => continue,
                 Err(err) => bridge_note!("{err}"),
             }
         }
@@ -897,6 +1138,236 @@ async fn sync_controls(
             Err(err) => bridge_note!("{err}"),
         }
     }
+    sync_group_panel(http, config, link, panels).await;
+}
+
+fn not_modified(err: &str) -> bool {
+    err.to_ascii_lowercase().contains("message is not modified")
+}
+
+fn has_topics(topics: &HashMap<String, Topic>, tg_chat: i64) -> bool {
+    let prefix = format!("{tg_chat}:");
+    topics.keys().any(|key| key.starts_with(&prefix))
+}
+
+fn commands_topic(config: &Config) -> Option<i64> {
+    config
+        .store
+        .load_setting(SETTING_COMMANDS_TOPIC)
+        .and_then(|raw| raw.parse().ok())
+}
+
+/// The topic of the group that holds commands, history status, and alerts.
+async fn ensure_commands_topic(http: &Http, config: &Config, group: i64) -> Option<i64> {
+    if let Some(thread_id) = commands_topic(config) {
+        return Some(thread_id);
+    }
+    let created = telegram(
+        http,
+        &config.token,
+        "createForumTopic",
+        json!({"chat_id": group, "name": text::BOT_COMMANDS_TOPIC}),
+    )
+    .await;
+    match created {
+        Ok(payload) => {
+            let thread_id = payload
+                .get("result")
+                .and_then(|result| result.get("message_thread_id"))
+                .and_then(Value::as_i64)?;
+            config
+                .store
+                .save_setting(SETTING_COMMANDS_TOPIC, &thread_id.to_string());
+            Some(thread_id)
+        }
+        Err(err) => {
+            bridge_note!("bot commands topic failed: {err}");
+            None
+        }
+    }
+}
+
+/// Updates the pinned panel in the bot commands topic, and creates both if they're gone.
+async fn sync_group_panel(
+    http: &Http,
+    config: &Config,
+    link: LinkState,
+    panels: &mut HashMap<i64, i64>,
+) {
+    let Some(group) = config.group else {
+        return;
+    };
+    if let Err(err) = telegram(
+        http,
+        &config.token,
+        "setMyCommands",
+        json!({
+            "commands": command_list(link),
+            "scope": {"type": "chat", "chat_id": group}
+        }),
+    )
+    .await
+    {
+        bridge_note!("{err}");
+    }
+    let text = group_panel_text(link);
+    let markup = group_panel_markup(link);
+    if let Some(message_id) = panels.get(&group).copied() {
+        match telegram(
+            http,
+            &config.token,
+            "editMessageText",
+            json!({
+                "chat_id": group,
+                "message_id": message_id,
+                "text": text,
+                "reply_markup": markup.clone(),
+            }),
+        )
+        .await
+        {
+            Ok(_) => return,
+            Err(err) if not_modified(&err) => return,
+            Err(err) => bridge_note!("{err}"),
+        }
+    }
+    for _ in 0..2 {
+        let Some(thread_id) = ensure_commands_topic(http, config, group).await else {
+            return;
+        };
+        let sent = telegram(
+            http,
+            &config.token,
+            "sendMessage",
+            json!({
+                "chat_id": group,
+                "message_thread_id": thread_id,
+                "text": text,
+                "reply_markup": markup.clone(),
+            }),
+        )
+        .await;
+        match sent {
+            Ok(payload) => {
+                let Some(message_id) = sent_message_id(&payload) else {
+                    return;
+                };
+                panels.insert(group, message_id);
+                config
+                    .store
+                    .save_setting(SETTING_GROUP_PANEL, &message_id.to_string());
+                if let Err(err) = telegram(
+                    http,
+                    &config.token,
+                    "pinChatMessage",
+                    json!({
+                        "chat_id": group,
+                        "message_id": message_id,
+                        "disable_notification": true
+                    }),
+                )
+                .await
+                {
+                    bridge_note!("group panel pin failed: {err}");
+                }
+                return;
+            }
+            Err(err) if thread_missing(&err) => {
+                config.store.save_setting(SETTING_COMMANDS_TOPIC, "");
+            }
+            Err(err) => {
+                bridge_note!("{err}");
+                return;
+            }
+        }
+    }
+}
+
+/// What the group lacks for the bridge, from the `getChat` and `getChatMember` results.
+fn group_gaps(chat: &Value, member: &Value) -> Vec<&'static str> {
+    let flag = |value: &Value, name: &str| value.get(name).and_then(Value::as_bool) == Some(true);
+    let mut gaps = Vec::new();
+    if !flag(chat, "is_forum") {
+        gaps.push(text::GROUP_GAP_TOPICS);
+    }
+    if member.get("status").and_then(Value::as_str) != Some("administrator") {
+        gaps.push(text::GROUP_GAP_ADMIN);
+        return gaps;
+    }
+    for (right, label) in [
+        ("can_manage_topics", text::GROUP_GAP_MANAGE_TOPICS),
+        ("can_delete_messages", text::GROUP_GAP_DELETE),
+        ("can_pin_messages", text::GROUP_GAP_PIN),
+    ] {
+        if !flag(member, right) {
+            gaps.push(label);
+        }
+    }
+    gaps
+}
+
+/// The bot's user ID, which is the part of the token before the colon.
+fn bot_id(token: &str) -> Option<i64> {
+    token.split(':').next()?.parse().ok()
+}
+
+/// Tells the allowed users if the configured group can't work.
+async fn check_group(http: &Http, config: &Config, group: i64) {
+    let chat = telegram(http, &config.token, "getChat", json!({"chat_id": group})).await;
+    let member = telegram(
+        http,
+        &config.token,
+        "getChatMember",
+        json!({"chat_id": group, "user_id": bot_id(&config.token)}),
+    )
+    .await;
+    let alert = match (chat, member) {
+        (Ok(chat), Ok(member)) => {
+            let gaps = group_gaps(&chat["result"], &member["result"]);
+            if gaps.is_empty() {
+                return;
+            }
+            format!("{} {}", text::GROUP_NOT_READY, gaps.join(", "))
+        }
+        (Err(err), _) | (_, Err(err)) => {
+            bridge_note!("group check failed: {err}");
+            text::GROUP_UNREACHABLE.to_owned()
+        }
+    };
+    bridge_note!("{alert}");
+    notify_private(http, config, &alert).await;
+}
+
+/// Clears the stored state that belongs to one Telegram chat when the destination changes.
+/// Message IDs are unique only inside one chat.
+fn reset_for_destination(
+    store: &Store,
+    group: Option<i64>,
+    map: &mut HashMap<i64, i64>,
+    links: &mut Links,
+    receipts: &mut Receipts,
+) -> bool {
+    let next = group
+        .map(|id| id.to_string())
+        .unwrap_or_else(|| "private".to_owned());
+    let previous = store
+        .load_setting(SETTING_DESTINATION)
+        .unwrap_or_else(|| "private".to_owned());
+    if previous == next {
+        return false;
+    }
+    links.tg.clear();
+    links.max.clear();
+    store.save_links(links);
+    receipts.inbound.clear();
+    receipts.pending_marks.clear();
+    store.save_receipts(receipts);
+    map.clear();
+    store.save_map(map);
+    store.save_setting(SETTING_COMMANDS_TOPIC, "");
+    store.save_setting(SETTING_GROUP_PANEL, "");
+    store.save_setting(SETTING_DESTINATION, &next);
+    true
 }
 
 async fn clear_reply_keyboard(http: &Http, config: &Config) {
@@ -942,23 +1413,22 @@ async fn ask_logout(http: &Http, config: &Config, asks: &mut HashMap<i64, i64>, 
         )
         .await;
     }
-    let Ok(payload) = telegram(
-        http,
-        &config.token,
-        "sendMessage",
-        json!({
-            "chat_id": user_id,
-            "text": text::LOGOUT_ASK,
-            "reply_markup": {
-                "inline_keyboard": [[
-                    {"text": text::YES, "callback_data": "logout_yes"},
-                    {"text": text::NO, "callback_data": "logout_no"}
-                ]]
-            }
-        }),
-    )
-    .await
-    else {
+    let mut body = json!({
+        "chat_id": user_id,
+        "text": text::LOGOUT_ASK,
+        "reply_markup": {
+            "inline_keyboard": [[
+                {"text": text::YES, "callback_data": "logout_yes"},
+                {"text": text::NO, "callback_data": "logout_no"}
+            ]]
+        }
+    });
+    if config.group == Some(user_id) {
+        if let Some(thread_id) = commands_topic(config) {
+            body["message_thread_id"] = json!(thread_id);
+        }
+    }
+    let Ok(payload) = telegram(http, &config.token, "sendMessage", body).await else {
         return;
     };
     if let Some(message_id) = sent_message_id(&payload) {
@@ -1028,6 +1498,15 @@ async fn run(config: Config) -> Result<(), String> {
     let mut offset = config.store.load_offset();
     let mut seen = config.store.load_seen();
     let mut ready_count = 0u32;
+    if reset_for_destination(
+        &config.store,
+        config.group,
+        &mut map,
+        &mut links,
+        &mut receipts,
+    ) {
+        bridge_note!("telegram destination changed: cleared stored message links");
+    }
     bridge_note!(
         "mode is {}",
         match config.mode {
@@ -1053,6 +1532,10 @@ async fn run(config: Config) -> Result<(), String> {
     });
     let mut http = telegram_http().await?;
     clear_reply_keyboard(&http, &config).await;
+    if let Some(group) = config.group {
+        bridge_note!("group mode, telegram group {group}");
+        check_group(&http, &config, group).await;
+    }
     // getUpdates runs on its own task. The main thread only watches it.
     let (mut offset_tx, mut poll_rx) = start_telegram(&config.token, offset);
     let mut tick = tokio::time::interval(Duration::from_secs(30));
@@ -1074,6 +1557,15 @@ async fn run(config: Config) -> Result<(), String> {
         }
     }
     let mut panels = HashMap::new();
+    if let (Some(group), Some(message_id)) = (
+        config.group,
+        config
+            .store
+            .load_setting(SETTING_GROUP_PANEL)
+            .and_then(|raw| raw.parse::<i64>().ok()),
+    ) {
+        panels.insert(group, message_id);
+    }
     let mut logout_asks = HashMap::new();
     sync_controls(&http, &config, link, &mut panels).await;
     bridge_note!("listening");
@@ -1087,7 +1579,14 @@ async fn run(config: Config) -> Result<(), String> {
     );
     let mut me: Option<i64> = None;
     let mut echoes = HashSet::<i64>::new();
-    let mut outbox = Outbox::default();
+    let mut outbox = Outbox {
+        grouped: config.group.is_some(),
+        ..Outbox::default()
+    };
+    staging::delete_leftovers(&config, &http).await;
+    if config.group.is_some() && config.mode == Mode::Thread {
+        outbox.staging.private = config.allowed.first().copied();
+    }
     loop {
         beat();
         refresh_winrunner_workers();
@@ -1114,7 +1613,7 @@ async fn run(config: Config) -> Result<(), String> {
         }
         if link == LinkState::Ready {
             if let Some(active) = client.as_mut() {
-                if outbox_delay(&outbox, unix_secs()) == Some(0) {
+                if outbox_wake(&outbox, unix_secs()) == Some(Duration::ZERO) {
                     flush_outbox(
                         &config,
                         &mut http,
@@ -1131,12 +1630,16 @@ async fn run(config: Config) -> Result<(), String> {
                 }
             }
         }
-        let retry_in = if link == LinkState::Ready {
-            outbox_delay(&outbox, unix_secs()).unwrap_or(0)
-        } else {
-            0
-        };
-        if retry_in >= 3 {
+        // A zero wait means that the message budget ran out: read MAX and Telegram, then
+        // go on.
+        let retry = (link == LinkState::Ready)
+            .then(|| outbox_wake(&outbox, unix_secs()))
+            .flatten();
+        let retry_wait = retry.unwrap_or_default();
+        let retry_in = retry_wait.as_secs();
+        // A wait for the group pace is normal, so only a longer one is worth a note.
+        let paced = outbox.history_after.saturating_sub(unix_secs());
+        if retry_in > paced.max(GROUP_HISTORY_PACE_SECS) {
             bridge_note!("outbox waiting {retry_in}s before the next send");
         }
         let wake = tokio::select! {
@@ -1146,7 +1649,7 @@ async fn run(config: Config) -> Result<(), String> {
                 None => Wake::TelegramStopped,
             },
             _ = tick.tick() => Wake::Tick,
-            _ = tokio::time::sleep(Duration::from_secs(retry_in)), if retry_in > 0 => Wake::Outbox,
+            _ = tokio::time::sleep(retry_wait), if retry.is_some() => Wake::Outbox,
             changed = auth_notes.changed() => Wake::Auth { changed: changed.is_ok() },
         };
         match wake {
@@ -1294,6 +1797,11 @@ async fn run(config: Config) -> Result<(), String> {
                     let Some(active) = client.as_mut() else {
                         continue;
                     };
+                    if config.group.is_some() {
+                        // The outbox opens it, at the pace of the group limit.
+                        outbox.wanted_topics.insert(0, (dialog, name));
+                        continue;
+                    }
                     let users = config.allowed.clone();
                     for tg_user in users {
                         if let Err(err) = open_history_topic(
@@ -1315,6 +1823,7 @@ async fn run(config: Config) -> Result<(), String> {
                     apply_delivery_status(&config, &mut http, &mut receipts, &mark).await;
                 }
                 Event::Read(mark) => {
+                    outbox.note_read_mark(&mark, me);
                     apply_read_status(&config, &mut http, &mut receipts, &mark, me).await;
                 }
                 Event::Message(message) => {
@@ -1638,19 +2147,19 @@ async fn track_history_status(
     outbox: &Outbox,
     message: &Message,
     me: Option<i64>,
-) {
+) -> Result<(), String> {
     if !has_history_status(message, me) {
-        return;
+        return Ok(());
     }
     let Some(chat_id) = message.chat_id else {
-        return;
+        return Ok(());
     };
     let Some(tg_message) = links.max.get(&message.id).copied() else {
-        return;
+        return Ok(());
     };
-    // `links` holds the copy sent to the last allowed user, so use that chat.
-    let Some(tg_chat) = config.allowed.last().copied() else {
-        return;
+    // `links` holds the copy sent to the last destination, so use that chat.
+    let Some(tg_chat) = config.destinations().last().copied() else {
+        return Ok(());
     };
     let previous = receipts.out.get(&message.id).cloned();
     let peer_mark = outbox.read_marks.get(&chat_id).copied().unwrap_or(0);
@@ -1662,24 +2171,25 @@ async fn track_history_status(
         message.time,
         peer_mark,
     );
-    if previous
-        .as_ref()
-        .is_some_and(|item| item.tg_message == receipt.tg_message && item.status == receipt.status)
-    {
-        return;
+    if previous.as_ref().is_some_and(|item| {
+        (item.tg_chat, item.tg_message, item.status)
+            == (receipt.tg_chat, receipt.tg_message, receipt.status)
+    }) {
+        return Ok(());
     }
     let emoji = status_emoji(receipt.status);
     receipts.out.insert(message.id, receipt);
     config.store.save_receipts(receipts);
     if let Err(err) = set_reaction(http, &config.token, tg_chat, tg_message, emoji).await {
-        bridge_note!("reaction failed: {err}");
         // Forget the unshown status, so the next history load sends it again.
         match previous {
             Some(previous) => receipts.out.insert(message.id, previous),
             None => receipts.out.remove(&message.id),
         };
         config.store.save_receipts(receipts);
+        return Err(err);
     }
+    Ok(())
 }
 
 async fn handle_read_reaction(
@@ -1692,7 +2202,15 @@ async fn handle_read_reaction(
     let Some(user) = reaction.user.as_ref() else {
         return Ok(());
     };
-    if !config.allowed.contains(&user.id) && !config.allowed.contains(&reaction.chat.id) {
+    // Message IDs repeat between chats, so only the destination chat counts.
+    let from_destination = match config.group {
+        Some(group) => reaction.chat.id == group && config.allowed.contains(&user.id),
+        None => {
+            reaction.chat.id > 0
+                && (config.allowed.contains(&user.id) || config.allowed.contains(&reaction.chat.id))
+        }
+    };
+    if !from_destination {
         return Ok(());
     }
     let eyes = reaction
@@ -1766,6 +2284,9 @@ fn enqueue_outbox(outbox: &mut Outbox, mode: Mode, message: Message, history: bo
         return;
     };
     let message_id = message.id;
+    if outbox.staging.contains(chat_id, message_id) {
+        return;
+    }
     let lane = outbox_lane(mode, chat_id);
     let queue = outbox.lanes.entry(lane).or_default();
     if let Some(index) = queue
@@ -1780,7 +2301,7 @@ fn enqueue_outbox(outbox: &mut Outbox, mode: Mode, message: Message, history: bo
     }
     queue.sort_by_key(|item| (item.time, item.id));
     if history {
-        outbox.history.insert((chat_id, message_id), true);
+        outbox.history.insert((chat_id, message_id), false);
     }
 }
 
@@ -1789,17 +2310,22 @@ fn due_lanes(outbox: &Outbox, now: u64) -> Vec<i64> {
         .lanes
         .iter()
         .filter(|(lane, queue)| {
-            !queue.is_empty() && outbox.wait_until.get(lane).copied().unwrap_or(0) <= now
+            !queue.is_empty()
+                && outbox.wait_until.get(lane).copied().unwrap_or(0) <= now
+                && outbox.group_hold(queue) <= now
         })
         .map(|(lane, _)| *lane)
         .collect();
     lanes.sort_by_key(|lane| {
-        outbox
-            .lanes
-            .get(lane)
+        let queue = outbox.lanes.get(lane);
+        // Group mode finishes a chat with a live message before other chats' history.
+        let history_only = outbox.grouped
+            && queue.is_some_and(|queue| queue.iter().all(|item| outbox.is_history(item)));
+        let (time, id) = queue
             .and_then(|queue| queue.first())
             .map(|message| (message.time, message.id))
-            .unwrap_or((i64::MAX, i64::MAX))
+            .unwrap_or((i64::MAX, i64::MAX));
+        (history_only, time, id)
     });
     lanes
 }
@@ -1817,12 +2343,23 @@ fn head_pause_secs(err: &str) -> u64 {
 
 fn hold_head(outbox: &mut Outbox, lane: i64, err: &str, now: u64) -> u32 {
     let tries = outbox.tries.entry(lane).or_insert(0);
-    *tries = tries.saturating_add(1);
-    let attempt = ((*tries - 1) % PHOTO_DOWNLOAD_TRIES) + 1;
-    let pause = head_pause_secs(err);
+    // A rate limit isn't a failed try, so a real error after it is still reported.
+    if retry_after(err).is_none() {
+        *tries = tries.saturating_add(1);
+    }
+    let attempt = (tries.saturating_sub(1) % PHOTO_DOWNLOAD_TRIES) + 1;
+    let mut pause = head_pause_secs(err);
+    // Group mode sends one history message per pace step, so a lane that keeps failing
+    // must wait longer than the step.
+    if outbox.grouped && retry_after(err).is_none() {
+        pause = (u64::from(*tries) * 2 * GROUP_HISTORY_PACE_SECS).min(60);
+    }
     outbox
         .wait_until
         .insert(lane, now.saturating_add(pause));
+    if outbox.grouped && retry_after(err).is_some() {
+        outbox.paused_until = now.saturating_add(pause);
+    }
     if should_log_pause("outbox", Some(err), pause) {
         bridge_log_line_level(
             "warn",
@@ -1847,6 +2384,10 @@ fn pop_head(outbox: &mut Outbox, lane: i64, message_id: i64) {
     };
     if let Some(chat_id) = removed.and_then(|message| message.chat_id) {
         outbox.history.remove(&(chat_id, message_id));
+        outbox
+            .sent_media
+            .retain(|(_, chat, message, _)| (*chat, *message) != (chat_id, message_id));
+        outbox.staging.direct.remove(&(chat_id, message_id));
     }
     let empty = match outbox.lanes.get(&lane) {
         Some(queue) => queue.is_empty(),
@@ -1860,7 +2401,7 @@ fn pop_head(outbox: &mut Outbox, lane: i64, message_id: i64) {
 }
 
 fn outbox_pending(outbox: &Outbox) -> bool {
-    outbox.lanes.values().any(|queue| !queue.is_empty())
+    outbox.lanes.values().any(|queue| !queue.is_empty()) || outbox.staging.staged().next().is_some()
 }
 
 fn refresh_winrunner_outbox_lag(outbox: &Outbox) {
@@ -1890,13 +2431,32 @@ fn refresh_winrunner_workers() {
 }
 
 fn outbox_delay(outbox: &Outbox, now: u64) -> Option<u64> {
-    let mut delay = None;
+    let mut delay = outbox
+        .after_load_ready_at()
+        .map(|ready_at| ready_at.saturating_sub(now));
+    if !outbox.wanted_topics.is_empty() {
+        let ready_at = outbox.paused_until.max(outbox.history_after);
+        let wait = ready_at.saturating_sub(now);
+        delay = Some(delay.map_or(wait, |item: u64| item.min(wait)));
+    }
     for (lane, queue) in &outbox.lanes {
         if queue.is_empty() {
             continue;
         }
-        let ready_at = outbox.wait_until.get(lane).copied().unwrap_or(now);
+        let ready_at = outbox
+            .wait_until
+            .get(lane)
+            .copied()
+            .unwrap_or(now)
+            .max(outbox.group_hold(queue));
         if ready_at <= now {
+            // `staging::wake` times the lanes that wait for a batch or the staging pace.
+            let waits = queue
+                .first()
+                .is_some_and(|head| staging::gate(outbox, *lane, head, now) == staging::Gate::Wait);
+            if waits {
+                continue;
+            }
             return Some(0);
         }
         let wait = ready_at.saturating_sub(now);
@@ -1905,17 +2465,25 @@ fn outbox_delay(outbox: &Outbox, now: u64) -> Option<u64> {
     delay
 }
 
+/// How long until the outbox has something to do. `None` if only an event can help.
+fn outbox_wake(outbox: &Outbox, now: u64) -> Option<Duration> {
+    let queued = outbox_delay(outbox, now).map(Duration::from_secs);
+    let staged = staging::wake(outbox, now);
+    queued.into_iter().chain(staged).min()
+}
+
 fn outbox_has_older(outbox: &Outbox, mode: Mode, message: &Message) -> bool {
     let Some(chat_id) = message.chat_id else {
         return false;
     };
     let lane = outbox_lane(mode, chat_id);
-    let Some(queue) = outbox.lanes.get(&lane) else {
-        return false;
-    };
     let rank = (message.time, message.id);
-    queue
-        .iter()
+    outbox
+        .lanes
+        .get(&lane)
+        .into_iter()
+        .flatten()
+        .chain(outbox.staging.staged())
         .any(|item| item.chat_id == Some(chat_id) && (item.time, item.id) < rank)
 }
 
@@ -1946,13 +2514,15 @@ async fn flush_outbox(
     outbox: &mut Outbox,
 ) -> usize {
     let mut sent = 0usize;
-    loop {
+    let mut attempts = 0usize;
+    'flush: loop {
+        outbox.sync_group_pace();
         let now = unix_secs();
         let lanes = due_lanes(outbox, now);
-        if lanes.is_empty() {
-            break;
-        }
-        let mut progressed = false;
+        // Before the queued history, which takes every paced slot.
+        let mut progressed = open_wanted_topic(config, http, client, topics, outbox).await;
+        progressed |=
+            staging::settle(config, http, client, links, receipts, topics, seen, outbox).await;
         for lane in lanes {
             let Some(head) = outbox
                 .lanes
@@ -1967,16 +2537,54 @@ async fn flush_outbox(
                 progressed = true;
                 continue;
             };
-            let history = outbox
-                .history
-                .get(&(chat_id, head.id))
-                .copied()
-                .unwrap_or(false);
-            match forward_max(
-                config, http, client, map, links, receipts, topics, &head, me, history,
-            )
-            .await
-            {
+            let queued_history = outbox.history.get(&(chat_id, head.id)).copied();
+            let history = queued_history.is_some();
+            let silent = queued_history == Some(true);
+            if outbox.grouped {
+                if attempts >= GROUP_FLUSH_BUDGET {
+                    break 'flush;
+                }
+                // A send earlier in this pass can start a pause or the history pace.
+                if outbox.group_hold(std::slice::from_ref(&head)) > unix_secs() {
+                    continue;
+                }
+            }
+            let gate = staging::gate(outbox, lane, &head, unix_secs());
+            if gate == staging::Gate::Wait {
+                continue;
+            }
+            if outbox.grouped {
+                if history && gate == staging::Gate::Send {
+                    outbox.history_after = unix_secs() + GROUP_HISTORY_PACE_SECS;
+                }
+                attempts += 1;
+            }
+            let forwarded = if gate == staging::Gate::Stage {
+                match staging::stage(
+                    config, http, client, map, links, receipts, topics, me, outbox, lane, &head,
+                )
+                .await
+                {
+                    Ok(staged) => {
+                        sent += usize::from(staged);
+                        progressed |= staged;
+                        continue;
+                    }
+                    Err(err) => Err(err),
+                }
+            } else {
+                SILENT
+                    .scope(
+                        silent,
+                        forward_max(
+                            config, http, client, map, links, receipts, topics, &head, me, history,
+                            &mut outbox.sent_media,
+                        ),
+                    )
+                    .await
+            };
+            outbox.sync_group_pace();
+            match forwarded {
                 Ok(()) => {
                     if let Some(chat_id) = head.chat_id {
                         let correlation_id =
@@ -1994,9 +2602,12 @@ async fn flush_outbox(
                     winrunner_events::flow_clear();
                     pop_head(outbox, lane, head.id);
                     mark_seen(seen, &config.store, &head);
-                    if history {
-                        track_history_status(config, http, links, receipts, outbox, &head, me)
-                            .await;
+                    if history && outbox.shows_history_status(lane) {
+                        if outbox.grouped {
+                            outbox.waiting_statuses.push_back(head);
+                        } else {
+                            history_status(config, http, links, receipts, outbox, &head, me).await;
+                        }
                     }
                     sent += 1;
                     progressed = true;
@@ -2007,24 +2618,151 @@ async fn flush_outbox(
                     }
                     winrunner_events::flow_clear();
                     let attempt = hold_head(outbox, lane, &err, unix_secs());
-                    bridge_note!("send failed ({attempt}/{PHOTO_DOWNLOAD_TRIES}): {err}");
-                    if !media_deferred(&err) && outbox.tries.get(&lane) == Some(&1) {
-                        bridge_note!("telegram send failed");
-                        record_error("telegram", &err);
-                    }
-                    if !media_deferred(&err) && attempt == 1 {
-                        if let Ok(fresh) = telegram_http().await {
-                            *http = fresh;
+                    // For a rate limit, the warning that `hold_head` logs is enough.
+                    if retry_after(&err).is_none() {
+                        bridge_note!("send failed ({attempt}/{PHOTO_DOWNLOAD_TRIES}): {err}");
+                        if !media_deferred(&err) && outbox.tries.get(&lane) == Some(&1) {
+                            bridge_note!("telegram send failed");
+                            record_error("telegram", &err);
+                        }
+                        if !media_deferred(&err) && attempt == 1 {
+                            if let Ok(fresh) = telegram_http().await {
+                                *http = fresh;
+                            }
                         }
                     }
                 }
             }
         }
+        progressed |= send_waiting_status(config, http, links, receipts, outbox, me).await;
         if !progressed {
             break;
         }
     }
+    post_done_notes(config, http, topics, outbox).await;
     sent
+}
+
+/// Sets one history status that waited for the load to end. Returns `true` if it did.
+async fn send_waiting_status(
+    config: &Config,
+    http: &Http,
+    links: &Links,
+    receipts: &mut Receipts,
+    outbox: &mut Outbox,
+    me: Option<i64>,
+) -> bool {
+    outbox.sync_group_pace();
+    let now = unix_secs();
+    if !outbox.after_load_ready_at().is_some_and(|ready_at| ready_at <= now) {
+        return false;
+    }
+    let Some(message) = outbox.waiting_statuses.pop_front() else {
+        return false;
+    };
+    let shown = track_history_status(config, http, links, receipts, outbox, &message, me).await;
+    outbox.sync_group_pace();
+    let Err(err) = shown else {
+        return true;
+    };
+    let Some(wait) = retry_after(&err) else {
+        bridge_note!("reaction failed: {err}");
+        return true;
+    };
+    outbox.paused_until = unix_secs() + wait.max(1);
+    outbox.waiting_statuses.push_front(message);
+    bridge_log_line_level(
+        "warn",
+        &format!("history status paused {wait}s: {}", redact_telegram(&err)),
+    );
+    false
+}
+
+/// Sets a history status now, and logs a failure.
+async fn history_status(
+    config: &Config,
+    http: &Http,
+    links: &Links,
+    receipts: &mut Receipts,
+    outbox: &Outbox,
+    message: &Message,
+    me: Option<i64>,
+) {
+    if let Err(err) =
+        track_history_status(config, http, links, receipts, outbox, message, me).await
+    {
+        bridge_note!("reaction failed: {err}");
+    }
+}
+
+/// Opens one topic that has no message to send. Returns `true` if it did.
+async fn open_wanted_topic(
+    config: &Config,
+    http: &mut Http,
+    client: &mut Client,
+    topics: &mut HashMap<String, Topic>,
+    outbox: &mut Outbox,
+) -> bool {
+    let Some(group) = config.group else {
+        return false;
+    };
+    let now = unix_secs();
+    if outbox.wanted_topics.is_empty() || outbox.paused_until.max(outbox.history_after) > now {
+        return false;
+    }
+    let (chat_id, name) = outbox.wanted_topics.remove(0);
+    outbox.history_after = now + GROUP_HISTORY_PACE_SECS;
+    let opened = open_history_topic(config, http, client, topics, group, chat_id, &name).await;
+    // The new topic and its photo take paced group slots.
+    outbox.sync_group_pace();
+    match opened {
+        Ok(()) => true,
+        Err(err) => {
+            bridge_note!("topic failed for chat {chat_id}: {err}");
+            if let Some(wait) = retry_after(&err) {
+                outbox.paused_until = now + wait.max(1);
+            }
+            if telegram_temporary(&err) {
+                outbox.wanted_topics.insert(0, (chat_id, name));
+            }
+            false
+        }
+    }
+}
+
+/// Takes the history results whose queued messages are all sent.
+fn take_done_notes(outbox: &mut Outbox) -> Vec<DoneNote> {
+    let (waiting, done): (Vec<_>, Vec<_>) = std::mem::take(&mut outbox.done_notes)
+        .into_iter()
+        .partition(|note| outbox.history_pending(note.chat));
+    outbox.done_notes = waiting;
+    done
+}
+
+async fn post_done_notes(
+    config: &Config,
+    http: &Http,
+    topics: &HashMap<String, Topic>,
+    outbox: &mut Outbox,
+) {
+    let Some(group) = config.group else {
+        return;
+    };
+    for note in take_done_notes(outbox) {
+        let thread_id = note
+            .chat
+            .and_then(|chat| topics.get(&topic_key(group, chat)))
+            .map(|topic| topic.thread_id);
+        if let Err(err) = post_status(http, config, group, thread_id, note.text).await {
+            bridge_note!("history status failed: {err}");
+            if telegram_temporary(&err) {
+                if let Some(wait) = retry_after(&err) {
+                    outbox.paused_until = unix_secs() + wait.max(1);
+                }
+                outbox.done_notes.push(note);
+            }
+        }
+    }
 }
 
 async fn catch_up(
@@ -2234,6 +2972,7 @@ async fn forward_max(
     message: &Message,
     me: Option<i64>,
     history: bool,
+    sent_media: &mut HashSet<SentMedia>,
 ) -> Result<(), String> {
     let Some(chat_id) = message.chat_id else {
         return Ok(());
@@ -2249,7 +2988,7 @@ async fn forward_max(
     );
     let route_summary = format!(
         "Route to {} Telegram chat(s), mode={}",
-        config.allowed.len(),
+        config.destinations().len(),
         match config.mode {
             Mode::Chat => "chat",
             Mode::Thread => "thread",
@@ -2318,10 +3057,10 @@ async fn forward_max(
         let mut files = Vec::new();
         let mut deferred = None::<String>;
         let mut delivered_files = Vec::new();
-        for item in &message.media {
+        for (position, item) in message.media.iter().enumerate() {
             if let Media::Photo { url } = item {
                 match download_photo(url).await {
-                    Ok(bytes) => files.push((item, bytes)),
+                    Ok(bytes) => files.push((position, item, bytes)),
                     Err(err) => {
                         bridge_note!("photo left as a url: {err}");
                         photo_urls.push(url.clone());
@@ -2330,7 +3069,7 @@ async fn forward_max(
                 continue;
             }
             match download_media(client, message, item).await {
-                Ok(bytes) => files.push((item, bytes)),
+                Ok(bytes) => files.push((position, item, bytes)),
                 Err(err) => {
                     bridge_note!("media download failed: {err}");
                     if media_retryable(&err) {
@@ -2349,9 +3088,18 @@ async fn forward_max(
                 bridge_note!("contact name is missing for chat {chat_id}");
             }
             let mut sent_any = false;
-            for user_id in &config.allowed {
+            for user_id in config.destinations() {
                 let mut caption_left = true;
-                for (item, bytes) in files.iter() {
+                for (position, item, bytes) in files.iter() {
+                    let part = (*user_id, chat_id, message.id, *position);
+                    if sent_media.contains(&part) {
+                        caption_left = false;
+                        sent_any = true;
+                        if let Media::File { file_id, .. } = item {
+                            delivered_files.push(*file_id);
+                        }
+                        continue;
+                    }
                     let caption = if caption_left {
                         if config.mode == Mode::Thread {
                             topic_caption.as_str()
@@ -2384,9 +3132,15 @@ async fn forward_max(
                     )
                     .await
                     {
+                        // A permanent error skips the file. A temporary one keeps the
+                        // message queued.
+                        if config.group.is_some() && telegram_temporary(&err) {
+                            return Err(err);
+                        }
                         bridge_note!("media send failed: {err}");
                         continue;
                     }
+                    sent_media.insert(part);
                     caption_left = false;
                     sent_any = true;
                     if let Media::File { file_id, .. } = item {
@@ -2459,7 +3213,7 @@ async fn forward_max(
                 stamp_line(&heading, &stamp)
             };
             let text = clip(&format!("{who}\n\n{body}"), 4000);
-            for user_id in &config.allowed {
+            for user_id in config.destinations() {
                 send_feed(
                     http,
                     config,
@@ -2490,7 +3244,7 @@ async fn forward_max(
             let reply_to = message
                 .reply_to
                 .and_then(|max_id| links.max.get(&max_id).copied());
-            for user_id in &config.allowed {
+            for user_id in config.destinations() {
                 if let Err(err) = send_in_topic(
                     http,
                     config,
@@ -2510,7 +3264,9 @@ async fn forward_max(
                 )
                 .await
                 {
-                    if history {
+                    // In a group, a send without a topic lands in General, where a
+                    // reply can't reach MAX.
+                    if history || config.group.is_some() {
                         return Err(err);
                     }
                     bridge_note!("topic send failed: {err}");
@@ -2644,7 +3400,7 @@ async fn relay_text(
             if chat_heading_missing(bold_prefix) {
                 bridge_note!("contact name is missing for chat {chat_id}");
             }
-            for user_id in &config.allowed {
+            for user_id in config.destinations() {
                 send_feed(
                     http,
                     config,
@@ -2669,7 +3425,7 @@ async fn relay_text(
             let reply_to = message
                 .reply_to
                 .and_then(|max_id| links.max.get(&max_id).copied());
-            for user_id in &config.allowed {
+            for user_id in config.destinations() {
                 if let Err(err) = send_in_topic(
                     http,
                     config,
@@ -2689,7 +3445,9 @@ async fn relay_text(
                 )
                 .await
                 {
-                    if history {
+                    // In a group, a send without a topic lands in General, where a
+                    // reply can't reach MAX.
+                    if history || config.group.is_some() {
                         return Err(err);
                     }
                     bridge_note!("topic send failed: {err}");
@@ -2782,6 +3540,21 @@ async fn send_in_topic(
     bold_prefix: &str,
     rich: Option<Value>,
 ) -> Result<(), String> {
+    if let Some(private) = staging::stage_chat() {
+        let sent = send_text(
+            http,
+            config,
+            private,
+            None,
+            reply_to,
+            text,
+            bold_prefix,
+            rich,
+        )
+        .await;
+        staging::record(label, &sent);
+        return sent.map(|_| ());
+    }
     let name = topic_name(label);
     let key = topic_key(tg_user, max_chat);
     let thread_id =
@@ -2869,7 +3642,7 @@ async fn ensure_topic(
                 Err(err) => bridge_note!("rename topic failed: {err}"),
             }
         }
-        pin_topic_photo(
+        post_topic_photo(
             http,
             config,
             client,
@@ -2903,14 +3676,14 @@ async fn ensure_topic(
         },
     );
     config.store.save_topics(topics);
-    pin_topic_photo(
+    post_topic_photo(
         http, config, client, topics, tg_user, max_chat, key, thread_id,
     )
     .await;
     Ok(thread_id)
 }
 
-async fn pin_topic_photo(
+async fn post_topic_photo(
     http: &Http,
     config: &Config,
     client: &mut Client,
@@ -2923,7 +3696,8 @@ async fn pin_topic_photo(
     if topics.get(key).is_some_and(|topic| topic.photo) {
         return;
     }
-    if !note_photo_try(key) {
+    // A reload creates a new topic for the same chat, and it needs its own try.
+    if !note_photo_try(&format!("{key}:{thread_id}")) {
         return;
     }
     let url = match client.chat_photo(max_chat).await {
@@ -2948,8 +3722,10 @@ async fn pin_topic_photo(
     let fields = vec![
         ("chat_id".to_owned(), tg_user.to_string()),
         ("message_thread_id".to_owned(), thread_id.to_string()),
+        // The photo only marks the topic, so it makes no sound.
+        ("disable_notification".to_owned(), "true".to_owned()),
     ];
-    let sent = match telegram_file(
+    if let Err(err) = telegram_file(
         http,
         &config.token,
         "sendPhoto",
@@ -2961,33 +3737,8 @@ async fn pin_topic_photo(
     )
     .await
     {
-        Ok(sent) => sent,
-        Err(err) => {
-            bridge_note!("topic photo failed: {err}");
-            return;
-        }
-    };
-    let Some(message_id) = sent
-        .get("result")
-        .and_then(|result| result.get("message_id"))
-        .and_then(Value::as_i64)
-    else {
-        bridge_note!("topic photo failed");
+        bridge_note!("topic photo failed: {err}");
         return;
-    };
-    if let Err(err) = telegram(
-        http,
-        &config.token,
-        "pinChatMessage",
-        json!({
-            "chat_id": tg_user,
-            "message_id": message_id,
-            "disable_notification": true
-        }),
-    )
-    .await
-    {
-        bridge_note!("topic photo pin failed: {err}");
     }
     mark_topic_photo(config, topics, key);
 }
@@ -3090,7 +3841,8 @@ async fn send_text_inner(
                 Ok(sent) => return telegram_message_id(&sent, "sendRichMessage"),
                 Err(err) => {
                     if let Some(wait) = retry_after(&err) {
-                        if attempt < 2 {
+                        // In a group, the outbox waits, so the bridge keeps reading.
+                        if attempt < 2 && config.group.is_none() {
                             bridge_sleep(
                                 "telegram rate limit, sendRichMessage",
                                 Duration::from_secs(wait.max(1)),
@@ -3231,6 +3983,22 @@ async fn send_media_inner(
     bold_prefix: &str,
 ) -> Result<(), String> {
     let reply_to = reply_to_max.and_then(|max_id| links.max.get(&max_id).copied());
+    if let Some(private) = staging::stage_chat() {
+        let sent = send_telegram_media(
+            http,
+            config,
+            private,
+            None,
+            reply_to,
+            caption,
+            item,
+            bytes,
+            bold_prefix,
+        )
+        .await;
+        staging::record(label, &sent);
+        return sent.map(|_| ());
+    }
     let tg_id = match config.mode {
         Mode::Chat => {
             send_telegram_media(
@@ -3264,7 +4032,8 @@ async fn send_media_inner(
             .await
             {
                 Ok(id) => id,
-                Err(err) if history => return Err(err),
+                // In a group, a send without a topic lands in General.
+                Err(err) if history || config.group.is_some() => return Err(err),
                 Err(err) => {
                     bridge_note!("topic send failed: {err}");
                     send_telegram_media(
@@ -4555,6 +5324,50 @@ fn stray_command_topic(
     Some(thread_id)
 }
 
+/// Deletes the stored topics of one Telegram chat, and returns how many there were.
+async fn delete_owned_topics(
+    config: &Config,
+    http: &Http,
+    topics: &mut HashMap<String, Topic>,
+    tg_chat: i64,
+) -> usize {
+    let prefix = format!("{tg_chat}:");
+    let owned: Vec<(String, i64)> = topics
+        .iter()
+        .filter(|(key, _)| key.starts_with(&prefix))
+        .map(|(key, topic)| (key.clone(), topic.thread_id))
+        .collect();
+    bridge_note!(
+        "clearing {} forum topics for telegram chat {tg_chat}",
+        owned.len()
+    );
+    let mut deleted = 0;
+    for (key, thread_id) in &owned {
+        let mut result = delete_topic(http, config, tg_chat, *thread_id).await;
+        if let Some(wait) = result.as_ref().err().and_then(|err| retry_after(err)) {
+            bridge_sleep(
+                "telegram rate limit, deleteForumTopic",
+                Duration::from_secs(wait.max(1)),
+                None,
+            )
+            .await;
+            result = delete_topic(http, config, tg_chat, *thread_id).await;
+        }
+        if let Err(err) = result {
+            bridge_note!("topic delete failed: {err}");
+            // Any other error means that Telegram can't delete the topic at all.
+            if telegram_temporary(&err) {
+                continue;
+            }
+        }
+        topics.remove(key);
+        deleted += 1;
+    }
+    config.store.save_topics(topics);
+    bridge_note!("deleted {deleted} forum topics");
+    deleted
+}
+
 async fn wipe_bot_chat(
     config: &Config,
     http: &mut Http,
@@ -4564,27 +5377,10 @@ async fn wipe_bot_chat(
     topics: &mut HashMap<String, Topic>,
     tg_user: i64,
 ) {
-    let prefix = format!("{tg_user}:");
-    let owned: Vec<(String, i64)> = topics
-        .iter()
-        .filter(|(key, _)| key.starts_with(&prefix))
-        .map(|(key, topic)| (key.clone(), topic.thread_id))
-        .collect();
-    bridge_note!(
-        "reread: clearing {} forum topics for telegram user {tg_user}",
-        owned.len()
-    );
-    for (key, thread_id) in &owned {
-        if let Err(err) = delete_topic(http, config, tg_user, *thread_id).await {
-            bridge_note!("topic delete failed: {err}");
-        }
-        topics.remove(key);
-    }
-    config.store.save_topics(topics);
-    bridge_note!("reread: deleted {} forum topics", owned.len());
+    let deleted = delete_owned_topics(config, http, topics, tg_user).await;
     winrunner_events::emit_history(
         "history.wipe",
-        &format!("Deleted {} forum topics", owned.len()),
+        &format!("Deleted {deleted} forum topics"),
         winrunner_events::FlowStatus::Ok,
         None,
     );
@@ -4670,7 +5466,9 @@ async fn telegram_with_retry(
             Ok(_) => return Ok(()),
             Err(err) => {
                 if let Some(wait) = retry_after(&err) {
-                    if attempt < 2 {
+                    // In a group, the outbox waits, so the bridge keeps reading.
+                    let group = body["chat_id"].as_i64().is_some_and(|id| id < 0);
+                    if attempt < 2 && !group {
                         attempt += 1;
                         bridge_sleep(
                             &format!("telegram rate limit, {method}"),
@@ -4765,7 +5563,7 @@ async fn open_history_topic(
             Ok(_) => return Ok(()),
             Err(err) => {
                 if let Some(wait) = retry_after(&err) {
-                    if attempt < 2 {
+                    if attempt < 2 && config.group.is_none() {
                         bridge_sleep(
                             "telegram rate limit, createForumTopic",
                             Duration::from_secs(wait.max(1)),
@@ -4810,8 +5608,11 @@ async fn load_topic_history(
             config.store.save_topics(topics);
             drop_chat_links(links, &history);
             config.store.save_links(links);
-            open_history_topic(config, http, client, topics, tg_user, chat_id, "").await?;
-            bridge_note!("topic recreated for chat {chat_id}");
+            // In group mode, the first queued message creates the topic.
+            if config.group.is_none() {
+                open_history_topic(config, http, client, topics, tg_user, chat_id, "").await?;
+                bridge_note!("topic recreated for chat {chat_id}");
+            }
             rewrite = true;
         }
     }
@@ -4825,19 +5626,31 @@ async fn load_topic_history(
         }
     }
     let mut owned = chat_queued(outbox, config.mode, chat_id);
-    for message in &history {
+    for (index, message) in history.iter().enumerate() {
         beat();
         if !rewrite && links.max.contains_key(&message.id) {
-            track_history_status(config, http, links, receipts, outbox, message, me).await;
+            if config.group.is_none() {
+                history_status(config, http, links, receipts, outbox, message, me).await;
+            } else if history.len() - index <= GROUP_HISTORY_STATUS_TAIL {
+                outbox.waiting_statuses.push_back(message.clone());
+            }
             continue;
         }
         let mut outgoing = message.clone();
         outgoing.text = history_body(message);
         enqueue_outbox(outbox, config.mode, outgoing, true);
+        // A reload sends messages that you already got, so it makes no sound.
+        if outbox.reread {
+            outbox.history.insert((chat_id, message.id), true);
+        }
         let queued = chat_queued(outbox, config.mode, chat_id);
         if queued > owned {
             owned = queued;
         }
+    }
+    if config.group.is_some() {
+        bridge_note!("history queued {owned} messages for chat {chat_id}");
+        return Ok(());
     }
     flush_outbox(
         config, http, client, map, links, receipts, topics, me, seen, outbox,
@@ -4947,7 +5760,13 @@ async fn load_all_history(
     let mut ready = Vec::new();
     for chat_id in chats {
         let fresh = !topics.contains_key(&topic_key(tg_user, chat_id));
-        if let Err(err) =
+        if config.group.is_some() {
+            // The outbox opens all topics before it sends history, at the group pace.
+            // Opening them here would block the bridge.
+            if fresh && outbox.wanted_topics.iter().all(|(chat, _)| *chat != chat_id) {
+                outbox.wanted_topics.push((chat_id, String::new()));
+            }
+        } else if let Err(err) =
             open_history_topic(config, http, client, topics, tg_user, chat_id, "").await
         {
             bridge_note!("history topic failed for chat {chat_id}: {err}");
@@ -4955,14 +5774,14 @@ async fn load_all_history(
         }
         ready.push((chat_id, fresh));
     }
-    bridge_note!("history opened {} topics", ready.len());
+    bridge_note!("history prepared {} chats", ready.len());
     let total = ready
         .iter()
         .filter(|(chat_id, _)| started.contains(chat_id))
         .count();
     winrunner_events::emit_history(
         "history.chats",
-        &format!("Found {total} chats, opened {} topics", ready.len()),
+        &format!("Found {total} chats, prepared {} topics", ready.len()),
         winrunner_events::FlowStatus::Ok,
         None,
     );
@@ -4979,6 +5798,9 @@ async fn load_all_history(
         )
         .await;
         let elapsed = Some(chat_started.elapsed().as_millis() as u64);
+        if config.group.is_some() {
+            want_empty_topic(config, topics, outbox, tg_user, chat_id);
+        }
         match loaded {
             Ok(()) => winrunner_events::emit_history(
                 "history.chat",
@@ -5000,7 +5822,41 @@ async fn load_all_history(
     Ok(())
 }
 
+/// Group mode: asks for the topic of a chat that has no queued message to open it.
+fn want_empty_topic(
+    config: &Config,
+    topics: &HashMap<String, Topic>,
+    outbox: &mut Outbox,
+    group: i64,
+    chat_id: i64,
+) {
+    if !topics.contains_key(&topic_key(group, chat_id))
+        && chat_queued(outbox, config.mode, chat_id) == 0
+        && outbox
+            .wanted_topics
+            .iter()
+            .all(|(chat, _)| *chat != chat_id)
+    {
+        outbox.wanted_topics.push((chat_id, String::new()));
+    }
+}
+
 async fn notify_main(http: &Http, config: &Config, text: &str) -> bool {
+    if let Some(group) = config.group {
+        if let Some(thread_id) = commands_topic(config) {
+            let body = json!({"chat_id": group, "message_thread_id": thread_id, "text": text});
+            if telegram(http, &config.token, "sendMessage", body)
+                .await
+                .is_ok()
+            {
+                return true;
+            }
+        }
+    }
+    notify_private(http, config, text).await
+}
+
+async fn notify_private(http: &Http, config: &Config, text: &str) -> bool {
     let mut sent = false;
     for user_id in &config.allowed {
         let body = json!({"chat_id": user_id, "text": text});
@@ -5036,15 +5892,23 @@ async fn post_status(
     tg_user: i64,
     thread_id: Option<i64>,
     text: &str,
-) {
+) -> Result<(), String> {
     let mut body = json!({
         "chat_id": tg_user,
         "text": text,
     });
+    // A group status with no topic goes to the bot commands topic, not to General.
+    let thread_id = thread_id.or_else(|| {
+        (config.group == Some(tg_user))
+            .then(|| commands_topic(config))
+            .flatten()
+    });
     if let Some(thread_id) = thread_id {
         body["message_thread_id"] = json!(thread_id);
     }
-    let _ = telegram(http, &config.token, "sendMessage", body).await;
+    telegram(http, &config.token, "sendMessage", body)
+        .await
+        .map(|_| ())
 }
 
 /// When the last history load or reread finished, in unix seconds.
@@ -5165,6 +6029,7 @@ async fn run_history_now(
         bridge_note!("history load requested for all chats");
     }
     if reread {
+        staging::discard(config, http, outbox, chat_id).await;
         if let Some(chat_id) = chat_id {
             if let Err(err) =
                 wipe_topic(config, http, client, links, topics, seen, tg_user, chat_id).await
@@ -5176,13 +6041,18 @@ async fn run_history_now(
             wipe_bot_chat(config, http, map, links, receipts, topics, tg_user).await;
         }
     }
+    // After the wipe, which clears the outbox.
+    outbox.reread = reread;
     if let Some(chat_id) = chat_id {
         let fresh = reread || !topics.contains_key(&topic_key(tg_user, chat_id));
-        if let Err(err) =
-            open_history_topic(config, http, client, topics, tg_user, chat_id, "").await
-        {
-            bridge_note!("history topic failed for chat {chat_id}: {err}");
-            return Ok(());
+        // In a group, the first queued message opens the topic.
+        if config.group.is_none() {
+            if let Err(err) =
+                open_history_topic(config, http, client, topics, tg_user, chat_id, "").await
+            {
+                bridge_note!("history topic failed for chat {chat_id}: {err}");
+                return Ok(());
+            }
         }
         let thread_id = if reread {
             topics
@@ -5201,7 +6071,7 @@ async fn run_history_now(
         } else {
             text::HISTORY_DONE_TOPIC
         };
-        post_status(http, config, tg_user, thread_id, loading).await;
+        let _ = post_status(http, config, tg_user, thread_id, loading).await;
         if let Err(err) = load_topic_history(
             config, http, client, map, links, receipts, topics, seen, outbox, me, tg_user, chat_id,
             fresh,
@@ -5210,21 +6080,60 @@ async fn run_history_now(
         {
             bridge_note!("history load failed for chat {chat_id}: {err}");
         }
-        post_status(http, config, tg_user, thread_id, done).await;
+        if config.group.is_some() {
+            want_empty_topic(config, topics, outbox, tg_user, chat_id);
+            outbox.done_notes.push(DoneNote {
+                chat: Some(chat_id),
+                text: done,
+            });
+            post_done_notes(config, http, topics, outbox).await;
+        } else {
+            let _ = post_status(http, config, tg_user, thread_id, done).await;
+        }
         bridge_note!(
             "reread history finished for MAX chat {chat_id}{}",
             if reread { "" } else { " (incremental load)" }
         );
         return Ok(());
     }
-    post_status(http, config, tg_user, None, text::HISTORY_LOADING).await;
+    let _ = post_status(http, config, tg_user, None, text::HISTORY_LOADING).await;
     load_all_history(
         config, http, client, map, links, receipts, topics, seen, outbox, me, tg_user,
     )
     .await?;
-    post_status(http, config, tg_user, None, text::HISTORY_DONE).await;
+    if config.group.is_some() {
+        outbox.done_notes.push(DoneNote {
+            chat: None,
+            text: text::HISTORY_DONE,
+        });
+        post_done_notes(config, http, topics, outbox).await;
+    } else {
+        let _ = post_status(http, config, tg_user, None, text::HISTORY_DONE).await;
+    }
     bridge_note!("history load finished for telegram user {tg_user}");
     Ok(())
+}
+
+/// Whether the bridge acts on an update from `sender` in `chat`: the private chat
+/// with the sender, or the configured group.
+fn accepts_chat(group: Option<i64>, chat: i64, sender: i64) -> bool {
+    chat == sender || group == Some(chat)
+}
+
+async fn ask_cleanup(http: &Http, config: &Config, user_id: i64) {
+    let body = json!({
+        "chat_id": user_id,
+        "text": text::DELETE_OLD_TOPICS_ASK,
+        "reply_markup": {
+            "inline_keyboard": [[
+                {"text": text::YES, "callback_data": "cleanup_yes"},
+                {"text": text::NO, "callback_data": "cleanup_no"}
+            ]]
+        }
+    });
+    if let Err(err) = telegram(http, &config.token, "sendMessage", body).await {
+        bridge_note!("{err}");
+    }
 }
 
 async fn handle_update(
@@ -5250,7 +6159,15 @@ async fn handle_update(
     }
     if let Some(callback) = &update.callback {
         let action = callback.data.as_deref();
-        if !config.allowed.contains(&callback.from.id) {
+        let chat = callback
+            .message
+            .as_ref()
+            .and_then(|message| message.chat.as_ref())
+            .map(|chat| chat.id)
+            .unwrap_or(callback.from.id);
+        if !config.allowed.contains(&callback.from.id)
+            || !accepts_chat(config.group, chat, callback.from.id)
+        {
             let _ = telegram(
                 http,
                 &config.token,
@@ -5261,10 +6178,11 @@ async fn handle_update(
             return Ok(());
         }
         let user_id = callback.from.id;
+        let dest = config.group.unwrap_or(user_id);
         let status_thread = callback.message.as_ref().and_then(|message| {
             message
                 .thread_id
-                .filter(|thread| topic_chat(topics, user_id, *thread).is_some())
+                .filter(|thread| chat == dest && topic_chat(topics, dest, *thread).is_some())
         });
         if matches!(action, Some("history") | Some("reread"))
             && (!history_allowed(*link) || client.is_none())
@@ -5280,7 +6198,7 @@ async fn handle_update(
                 }),
             )
             .await;
-            refuse_history(http, config, *link, panels, user_id, status_thread).await;
+            refuse_history(http, config, *link, panels, dest, status_thread).await;
             return Ok(());
         }
         let _ = telegram(
@@ -5291,7 +6209,34 @@ async fn handle_update(
         )
         .await;
         match action {
+            Some("cleanup") | Some("cleanup_yes") | Some("cleanup_no") => {
+                if config.group.is_none() || chat != user_id {
+                    return Ok(());
+                }
+                if action == Some("cleanup") {
+                    ask_cleanup(http, config, user_id).await;
+                    return Ok(());
+                }
+                if let Some(message) = &callback.message {
+                    let _ = telegram(
+                        http,
+                        &config.token,
+                        "deleteMessage",
+                        json!({"chat_id": user_id, "message_id": message.message_id}),
+                    )
+                    .await;
+                }
+                if action == Some("cleanup_yes") {
+                    delete_owned_topics(config, http, topics, user_id).await;
+                    sync_controls(http, config, *link, panels).await;
+                }
+                return Ok(());
+            }
             Some("logout") => {
+                if config.group.is_some() {
+                    staging::discard(config, http, outbox, None).await;
+                    outbox.clear_queued();
+                }
                 begin_logout(
                     config,
                     http,
@@ -5301,21 +6246,21 @@ async fn handle_update(
                     me,
                     panels,
                     logout_asks,
-                    user_id,
+                    chat,
                 )
                 .await;
                 return Ok(());
             }
             Some("logout_yes") => {
-                wipe_bot_chat(config, http, map, links, receipts, topics, user_id).await;
+                wipe_bot_chat(config, http, map, links, receipts, topics, dest).await;
                 seen.clear();
                 config.store.save_seen(seen);
-                close_logout_ask(http, config, logout_asks, user_id).await;
+                close_logout_ask(http, config, logout_asks, chat).await;
                 sync_controls(http, config, *link, panels).await;
                 return Ok(());
             }
             Some("logout_no") => {
-                close_logout_ask(http, config, logout_asks, user_id).await;
+                close_logout_ask(http, config, logout_asks, chat).await;
                 sync_controls(http, config, *link, panels).await;
                 return Ok(());
             }
@@ -5323,10 +6268,12 @@ async fn handle_update(
             _ => return Ok(()),
         }
         let Some(active) = client.as_mut() else {
-            refuse_history(http, config, *link, panels, user_id, status_thread).await;
+            refuse_history(http, config, *link, panels, dest, status_thread).await;
             return Ok(());
         };
         let reread = action == Some("reread");
+        // Recreates the bot commands topic if someone deleted it.
+        sync_group_panel(http, config, *link, panels).await;
         return run_history(
             config,
             http,
@@ -5338,7 +6285,7 @@ async fn handle_update(
             seen,
             outbox,
             *me,
-            user_id,
+            dest,
             status_thread,
             reread,
         )
@@ -5350,10 +6297,41 @@ async fn handle_update(
     let Some(from) = message.from.as_ref().map(|user| user.id) else {
         return Ok(());
     };
+    let Some(chat) = message.chat.as_ref().map(|chat| chat.id) else {
+        return Ok(());
+    };
+    if message.pinned_message.is_some() && config.group == Some(chat) {
+        // Removes the "pinned a message" line of the bridge's own pins.
+        if Some(from) == bot_id(&config.token) {
+            let _ = telegram(
+                http,
+                &config.token,
+                "deleteMessage",
+                json!({"chat_id": chat, "message_id": message.message_id}),
+            )
+            .await;
+        }
+        return Ok(());
+    }
     if !config.allowed.contains(&from) {
         return Ok(());
     }
+    if !accepts_chat(config.group, chat, from) {
+        bridge_note!(
+            "ignored a message from telegram group {chat}; set TELEGRAM_GROUP_ID to use it"
+        );
+        return Ok(());
+    }
+    let private = chat == from;
+    // The chat that holds the topics.
+    let dest = config.group.unwrap_or(from);
     let text = inbound_text(message);
+    if is_cleanup_command(&text) {
+        if config.group.is_some() && private && has_topics(topics, from) {
+            ask_cleanup(http, config, from).await;
+        }
+        return Ok(());
+    }
     if is_setup_command(&text) {
         if *link != LinkState::Off {
             return Ok(());
@@ -5363,6 +6341,10 @@ async fn handle_update(
         return Ok(());
     }
     if is_logout_command(&text) {
+        if config.group.is_some() {
+            staging::discard(config, http, outbox, None).await;
+            outbox.clear_queued();
+        }
         begin_logout(
             config,
             http,
@@ -5372,7 +6354,7 @@ async fn handle_update(
             me,
             panels,
             logout_asks,
-            from,
+            chat,
         )
         .await;
         return Ok(());
@@ -5380,17 +6362,24 @@ async fn handle_update(
     if is_history_command(&text) || is_reread_command(&text) {
         let status_thread = message
             .thread_id
-            .filter(|thread| topic_chat(topics, from, *thread).is_some());
+            .filter(|thread| chat == dest && topic_chat(topics, dest, *thread).is_some());
         if !history_allowed(*link) || client.is_none() {
-            refuse_history(http, config, *link, panels, from, status_thread).await;
+            refuse_history(http, config, *link, panels, dest, status_thread).await;
             return Ok(());
         }
         let Some(active) = client.as_mut() else {
-            refuse_history(http, config, *link, panels, from, status_thread).await;
+            refuse_history(http, config, *link, panels, dest, status_thread).await;
             return Ok(());
         };
         let reread = is_reread_command(&text);
-        if let Some(thread_id) = stray_command_topic(message, topics, from) {
+        // In a group, an unknown topic can be the bot commands topic or one of yours.
+        let stray = config
+            .group
+            .is_none()
+            .then(|| stray_command_topic(message, topics, from))
+            .flatten();
+        sync_group_panel(http, config, *link, panels).await;
+        if let Some(thread_id) = stray {
             if let Err(err) = delete_topic(http, config, from, thread_id).await {
                 bridge_note!("history command topic delete failed: {err}");
             } else {
@@ -5408,11 +6397,15 @@ async fn handle_update(
             seen,
             outbox,
             *me,
-            from,
+            dest,
             status_thread,
             reread,
         )
         .await;
+    }
+    // In group mode, only the group reaches MAX.
+    if config.group.is_some() && private {
+        return Ok(());
     }
     if !history_allowed(*link) {
         return Ok(());
@@ -5460,7 +6453,7 @@ async fn handle_update(
         let Some(thread_id) = message.thread_id else {
             return Ok(());
         };
-        let Some(chat_id) = topic_chat(topics, from, thread_id) else {
+        let Some(chat_id) = topic_chat(topics, dest, thread_id) else {
             return Ok(());
         };
         let reply_to = match topic_reply_target(message) {
@@ -5520,10 +6513,10 @@ async fn handle_update(
             Ok(bytes) => Some((bytes, document_name(document))),
             Err(err) => {
                 bridge_note!("document download failed: {err}");
-                post_status(
+                let _ = post_status(
                     http,
                     config,
-                    from,
+                    chat,
                     message.thread_id,
                     document_failure(&err),
                 )
@@ -5604,7 +6597,7 @@ async fn handle_update(
             send_file_on_tcp(client, chat_id, &text, reply_to, &bytes, &name, attaches).await;
         if let Err(err) = &sent {
             bridge_note!("document send failed: {err}");
-            post_status(http, config, from, message.thread_id, document_failure(err)).await;
+            let _ = post_status(http, config, chat, message.thread_id, document_failure(err)).await;
         }
         (sent, true)
     } else {
@@ -5624,7 +6617,7 @@ async fn handle_update(
         }
         Err(err) if contact_error_kind(&err) == ContactErrorKind::Privacy => {
             bridge_note!("{err}");
-            post_status(http, config, from, message.thread_id, text::CONTACT_PRIVACY).await;
+            let _ = post_status(http, config, chat, message.thread_id, text::CONTACT_PRIVACY).await;
             return Ok(());
         }
         Err(err) => return Err(err),
@@ -5637,13 +6630,13 @@ async fn handle_update(
                 receipts,
                 &config.store,
                 max_id,
-                from,
+                chat,
                 message.message_id,
                 chat_id,
                 unix_ms(),
             );
             if let Err(err) =
-                set_reaction(http, &config.token, from, message.message_id, REACT_SENT).await
+                set_reaction(http, &config.token, chat, message.message_id, REACT_SENT).await
             {
                 bridge_note!("reaction failed: {err}");
             }
@@ -6748,8 +7741,13 @@ async fn telegram_file(
     mime: &str,
     bytes: &[u8],
 ) -> Result<Value, String> {
+    let chat_id = fields
+        .iter()
+        .find(|(key, _)| key == "chat_id")
+        .and_then(|(_, value)| value.parse().ok());
     let mut last = String::new();
     for attempt in 1..=2 {
+        note_group_call(method, chat_id);
         let part = Part::bytes(bytes.to_vec())
             .file_name(filename.to_owned())
             .mime_str(mime)
@@ -6758,6 +7756,9 @@ async fn telegram_file(
         let mut form = Form::new().percent_encode_noop();
         for (key, value) in &fields {
             form = form.text(key.clone(), value.clone());
+        }
+        if sends_silently(method) {
+            form = form.text("disable_notification", "true");
         }
         form = form.part(field.to_owned(), part);
         let url = format!("https://api.telegram.org/bot{token}/{method}");
@@ -6817,12 +7818,22 @@ fn telegram_send_again(err: &str) -> bool {
         || lower.contains("10054")
 }
 
+/// Whether the same call can succeed later.
+fn telegram_temporary(err: &str) -> bool {
+    retry_after(err).is_some() || telegram_connect_again(err) || telegram_send_again(err)
+}
+
 fn telegram_connect_again(err: &str) -> bool {
     err.to_ascii_lowercase().contains("(connect)")
 }
 
 async fn telegram(http: &Http, token: &str, method: &str, body: Value) -> Result<Value, String> {
     beat();
+    note_group_call(method, body["chat_id"].as_i64());
+    let mut body = body;
+    if sends_silently(method) {
+        body["disable_notification"] = Value::Bool(true);
+    }
     let url = format!("https://api.telegram.org/bot{token}/{method}");
     let response = http
         .post(url)
@@ -6893,6 +7904,10 @@ struct TgMessage {
     message_id: i64,
     #[serde(default)]
     from: Option<TgUser>,
+    #[serde(default)]
+    chat: Option<TgChat>,
+    #[serde(default)]
+    pinned_message: Option<serde::de::IgnoredAny>,
     #[serde(default)]
     text: Option<String>,
     #[serde(default)]
@@ -7034,7 +8049,7 @@ fn pending_out_chats(receipts: &Receipts) -> Vec<i64> {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
 
     #[test]
@@ -7273,6 +8288,8 @@ mod tests {
         let gif = TgMessage {
             message_id: 1,
             from: None,
+            chat: None,
+            pinned_message: None,
             text: None,
             caption: None,
             photo: Vec::new(),
@@ -7290,6 +8307,8 @@ mod tests {
         let note = TgMessage {
             message_id: 2,
             from: None,
+            chat: None,
+            pinned_message: None,
             text: None,
             caption: None,
             photo: Vec::new(),
@@ -7394,6 +8413,8 @@ mod tests {
         let plain = TgMessage {
             message_id: 8,
             from: None,
+            chat: None,
+            pinned_message: None,
             text: None,
             caption: None,
             photo: Vec::new(),
@@ -7409,6 +8430,8 @@ mod tests {
         let anchored = TgMessage {
             message_id: 8,
             from: None,
+            chat: None,
+            pinned_message: None,
             text: None,
             caption: None,
             photo: Vec::new(),
@@ -7427,6 +8450,8 @@ mod tests {
         let opened = TgMessage {
             message_id: 8,
             from: None,
+            chat: None,
+            pinned_message: None,
             text: None,
             caption: None,
             photo: Vec::new(),
@@ -7445,6 +8470,8 @@ mod tests {
         let reply = TgMessage {
             message_id: 9,
             from: None,
+            chat: None,
+            pinned_message: None,
             text: None,
             caption: None,
             photo: Vec::new(),
@@ -7820,6 +8847,8 @@ mod tests {
         let command = TgMessage {
             message_id: 40,
             from: None,
+            chat: None,
+            pinned_message: None,
             text: Some("/history".into()),
             caption: None,
             photo: Vec::new(),
@@ -7838,6 +8867,8 @@ mod tests {
         let inside = TgMessage {
             message_id: 41,
             from: None,
+            chat: None,
+            pinned_message: None,
             text: Some("Загрузить историю".into()),
             caption: None,
             photo: Vec::new(),
@@ -7955,7 +8986,9 @@ mod tests {
         assert_eq!(head_pause_secs("retry after 10"), 10);
         assert_eq!(head_pause_secs("send failed"), 1);
         let (lane, _, _) = due_head(&held, now).unwrap();
+        let tries = held.tries.get(&lane).copied();
         hold_head(&mut held, lane, "retry after 10", now);
+        assert_eq!(held.tries.get(&lane).copied().unwrap_or(0), tries.unwrap_or(0));
         assert_eq!(held.wait_until.get(&lane).copied(), Some(now + 10));
         assert!(due_head(&held, now).is_none());
         assert_eq!(due_head(&held, now + 10).unwrap().2, 2);
@@ -8184,5 +9217,333 @@ mod tests {
         assert!(session_rejected(
             "saved MAX session was rejected. Run the program again and sign in"
         ));
+    }
+
+    fn temp_config(group: Option<i64>) -> Config {
+        static NEXT: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+        let dir = std::env::temp_dir().join(format!(
+            "bridge-group-{}-{}-{}",
+            std::process::id(),
+            unix_ms(),
+            NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+        ));
+        fs::create_dir_all(&dir).unwrap();
+        Config {
+            token: "77:test".to_owned(),
+            allowed: vec![5, 6],
+            mode: Mode::Thread,
+            group,
+            store: Arc::new(Store::open(dir.join("max.db")).unwrap()),
+        }
+    }
+
+    pub(crate) fn sample_in(chat_id: i64, id: i64, time: i64) -> Message {
+        Message {
+            chat_id: Some(chat_id),
+            ..sample(id, time)
+        }
+    }
+
+    fn grouped_outbox() -> Outbox {
+        Outbox {
+            grouped: true,
+            ..Outbox::default()
+        }
+    }
+
+    #[test]
+    fn only_the_newest_group_history_gets_a_status() {
+        for grouped in [true, false] {
+            let mut outbox = Outbox {
+                grouped,
+                ..Outbox::default()
+            };
+            let total = GROUP_HISTORY_STATUS_TAIL as i64 + 2;
+            for id in 1..=total {
+                enqueue_outbox(&mut outbox, Mode::Thread, sample_in(1, id, id), true);
+            }
+            // A live message doesn't count as history that is left.
+            enqueue_outbox(&mut outbox, Mode::Thread, sample_in(1, 99, 99), false);
+            let mut shown = Vec::new();
+            for id in 1..=total {
+                pop_head(&mut outbox, 1, id);
+                if outbox.shows_history_status(1) {
+                    shown.push(id);
+                }
+            }
+            let expected: Vec<i64> = if grouped {
+                (3..=total).collect()
+            } else {
+                (1..=total).collect()
+            };
+            assert_eq!(shown, expected);
+        }
+    }
+
+    #[test]
+    fn only_send_calls_of_a_silent_message_lose_the_sound() {
+        assert!(!sends_silently("sendMessage"));
+        SILENT.sync_scope(true, || {
+            assert!(sends_silently("sendMessage"));
+            assert!(!sends_silently("createForumTopic"));
+        });
+        SILENT.sync_scope(false, || assert!(!sends_silently("sendMessage")));
+    }
+
+    #[test]
+    fn every_group_call_takes_a_history_slot() {
+        let step = GROUP_HISTORY_PACE_SECS;
+        assert_eq!(next_group_slot(0, 100), 100 + step);
+        // A call during the wait adds its own slot.
+        assert_eq!(next_group_slot(100 + step, 101), 100 + 2 * step);
+    }
+
+    #[test]
+    fn history_statuses_wait_for_the_load_to_end() {
+        let mut outbox = grouped_outbox();
+        outbox.waiting_statuses.push_back(sample_in(1, 1, 10));
+        enqueue_outbox(&mut outbox, Mode::Thread, sample_in(1, 2, 20), true);
+        assert_eq!(outbox.after_load_ready_at(), None);
+        pop_head(&mut outbox, 1, 2);
+        outbox.history_after = 103;
+        assert_eq!(outbox.after_load_ready_at(), Some(103));
+        assert_eq!(outbox_delay(&outbox, 100), Some(3));
+    }
+
+    #[test]
+    fn group_id_must_be_negative_and_needs_thread_mode() {
+        assert_eq!(parse_group_id("", Mode::Chat), Ok(None));
+        assert_eq!(
+            parse_group_id(" -1001234567890 ", Mode::Thread),
+            Ok(Some(-1001234567890))
+        );
+        assert!(parse_group_id("-100", Mode::Chat).is_err());
+        assert!(parse_group_id("group", Mode::Thread).is_err());
+        assert!(parse_group_id("100", Mode::Thread).is_err());
+        assert!(parse_group_id("0", Mode::Thread).is_err());
+    }
+
+    #[test]
+    fn a_group_replaces_the_private_chats_as_the_destination() {
+        assert_eq!(temp_config(None).destinations(), [5, 6]);
+        assert_eq!(temp_config(Some(-100)).destinations(), [-100]);
+        assert_eq!(bot_id("77:test"), Some(77));
+    }
+
+    #[test]
+    fn updates_come_from_the_private_chat_or_the_configured_group() {
+        assert!(accepts_chat(None, 5, 5));
+        assert!(!accepts_chat(None, -100, 5));
+        assert!(accepts_chat(Some(-100), -100, 5));
+        assert!(accepts_chat(Some(-100), 5, 5));
+        assert!(!accepts_chat(Some(-100), -200, 5));
+    }
+
+    #[test]
+    fn a_group_reply_in_a_topic_reaches_that_max_chat() {
+        let mut topics = HashMap::new();
+        topics.insert(
+            topic_key(-100, 9),
+            Topic {
+                thread_id: 3,
+                name: "Маня Н".into(),
+                photo: false,
+            },
+        );
+        assert_eq!(topic_chat(&topics, -100, 3), Some(9));
+        assert_eq!(topic_chat(&topics, -100, 4), None);
+        assert!(has_topics(&topics, -100));
+        assert!(!has_topics(&topics, 5));
+    }
+
+    #[test]
+    fn group_panels_have_no_mini_app_button() {
+        for link in [LinkState::Off, LinkState::Connecting, LinkState::Ready] {
+            assert!(!group_panel_markup(link).to_string().contains("web_app"));
+        }
+        assert_eq!(
+            group_panel_markup(LinkState::Off)["inline_keyboard"],
+            json!([])
+        );
+        let ready = group_panel_markup(LinkState::Ready);
+        assert_eq!(ready["inline_keyboard"][0][0]["callback_data"], "history");
+        assert_eq!(ready["inline_keyboard"][2][0]["callback_data"], "logout");
+    }
+
+    #[test]
+    fn the_private_panel_offers_cleanup_only_with_old_topics() {
+        let without = private_panel_markup(LinkState::Ready, true, false).to_string();
+        assert!(without.contains("web_app") && !without.contains("history"));
+        assert!(!without.contains("cleanup"));
+        let with = private_panel_markup(LinkState::Ready, true, true).to_string();
+        assert!(with.contains("cleanup"));
+        assert_eq!(
+            private_panel_markup(LinkState::Ready, false, false),
+            panel_markup(LinkState::Ready)
+        );
+        assert!(is_cleanup_command("/cleanup@bridge"));
+        assert!(!is_cleanup_command("cleanup"));
+    }
+
+    #[test]
+    fn a_new_destination_clears_links_and_keeps_seen() {
+        let config = temp_config(Some(-100));
+        let store = &config.store;
+        let mut seen = HashMap::new();
+        seen.insert(9, Cursor { time: 1, id: 1 });
+        store.save_seen(&seen);
+        let mut map = HashMap::from([(1, 9)]);
+        let mut links = Links::default();
+        links.tg.insert(1, 2);
+        links.max.insert(2, 1);
+        let mut receipts = Receipts::default();
+        remember_inbound(&mut receipts, store, 8, 9, 42, 100);
+        assert!(reset_for_destination(
+            store,
+            config.group,
+            &mut map,
+            &mut links,
+            &mut receipts
+        ));
+        assert!(map.is_empty() && links.tg.is_empty() && links.max.is_empty());
+        assert!(store.load_receipts().inbound.is_empty());
+        assert_eq!(store.load_seen().len(), 1);
+        links.tg.insert(1, 2);
+        assert!(!reset_for_destination(
+            store,
+            config.group,
+            &mut map,
+            &mut links,
+            &mut receipts
+        ));
+        assert_eq!(links.tg.len(), 1);
+        assert!(reset_for_destination(
+            store,
+            None,
+            &mut map,
+            &mut links,
+            &mut receipts
+        ));
+    }
+
+    #[test]
+    fn a_missing_destination_setting_means_private_chats() {
+        let config = temp_config(None);
+        let mut links = Links::default();
+        links.tg.insert(1, 2);
+        assert!(!reset_for_destination(
+            &config.store,
+            None,
+            &mut HashMap::new(),
+            &mut links,
+            &mut Receipts::default()
+        ));
+        assert_eq!(links.tg.len(), 1);
+    }
+
+    #[test]
+    fn a_group_rate_limit_pauses_every_lane() {
+        let limit = "telegram sendMessage returned 429: Too Many Requests: retry after 7";
+        for grouped in [false, true] {
+            let mut outbox = Outbox {
+                grouped,
+                ..Outbox::default()
+            };
+            enqueue_outbox(&mut outbox, Mode::Thread, sample_in(1, 1, 10), false);
+            enqueue_outbox(&mut outbox, Mode::Thread, sample_in(2, 2, 20), false);
+            hold_head(&mut outbox, 1, limit, 100);
+            assert_eq!(due_lanes(&outbox, 100).is_empty(), grouped);
+            assert_eq!(due_lanes(&outbox, 107).len(), 2);
+            assert_eq!(
+                outbox_delay(&outbox, 100),
+                Some(if grouped { 7 } else { 0 })
+            );
+        }
+    }
+
+    #[test]
+    fn group_mode_sends_live_messages_before_other_chats_history() {
+        let mut outbox = grouped_outbox();
+        enqueue_outbox(&mut outbox, Mode::Thread, sample_in(1, 1, 10), true);
+        enqueue_outbox(&mut outbox, Mode::Thread, sample_in(2, 2, 90), false);
+        // A live message in a loading chat waits for that chat's history.
+        enqueue_outbox(&mut outbox, Mode::Thread, sample_in(3, 3, 20), true);
+        enqueue_outbox(&mut outbox, Mode::Thread, sample_in(3, 4, 95), false);
+        assert_eq!(due_lanes(&outbox, 100), [3, 2, 1]);
+        outbox.history_after = 103;
+        assert_eq!(due_lanes(&outbox, 100), [2]);
+        assert_eq!(outbox_delay(&outbox, 100), Some(0));
+        pop_head(&mut outbox, 2, 2);
+        assert_eq!(outbox_delay(&outbox, 100), Some(3));
+    }
+
+    #[test]
+    fn a_history_result_waits_for_the_queued_history() {
+        let mut outbox = grouped_outbox();
+        enqueue_outbox(&mut outbox, Mode::Thread, sample_in(1, 1, 10), true);
+        outbox.wanted_topics.push((2, String::new()));
+        for chat in [Some(1), None] {
+            outbox.done_notes.push(DoneNote {
+                chat,
+                text: text::HISTORY_DONE,
+            });
+        }
+        assert!(take_done_notes(&mut outbox).is_empty());
+        pop_head(&mut outbox, 1, 1);
+        assert_eq!(take_done_notes(&mut outbox).len(), 1);
+        outbox.wanted_topics.clear();
+        assert_eq!(take_done_notes(&mut outbox).len(), 1);
+        outbox.clear_queued();
+        assert!(outbox.grouped && !outbox_pending(&outbox));
+    }
+
+    #[test]
+    fn group_gaps_name_what_is_missing() {
+        let forum = json!({"is_forum": true});
+        let admin = json!({
+            "status": "administrator",
+            "can_manage_topics": true,
+            "can_delete_messages": true,
+            "can_pin_messages": true
+        });
+        assert!(group_gaps(&forum, &admin).is_empty());
+        assert_eq!(
+            group_gaps(&json!({}), &json!({"status": "member"})),
+            [text::GROUP_GAP_TOPICS, text::GROUP_GAP_ADMIN]
+        );
+        assert_eq!(
+            group_gaps(
+                &forum,
+                &json!({"status": "administrator", "can_pin_messages": true})
+            ),
+            [text::GROUP_GAP_MANAGE_TOPICS, text::GROUP_GAP_DELETE]
+        );
+    }
+
+    #[test]
+    fn a_failing_group_lane_waits_longer_than_the_history_pace() {
+        let mut outbox = grouped_outbox();
+        hold_head(&mut outbox, 1, "media deferred: timed out", 100);
+        assert!(outbox.wait_until[&1] > 100 + GROUP_HISTORY_PACE_SECS);
+        assert_eq!(outbox.paused_until, 0);
+    }
+
+    #[test]
+    fn a_sent_message_forgets_its_sent_media() {
+        let mut outbox = grouped_outbox();
+        enqueue_outbox(&mut outbox, Mode::Thread, sample_in(2, 2, 10), false);
+        outbox.sent_media.insert((-100, 2, 2, 0));
+        outbox.sent_media.insert((-100, 3, 2, 0));
+        pop_head(&mut outbox, 2, 2);
+        assert_eq!(outbox.sent_media, HashSet::from([(-100, 3, 2, 0)]));
+    }
+
+    #[test]
+    fn telegram_temporary_errors_are_told_apart() {
+        assert!(telegram_temporary("Too Many Requests: retry after 5"));
+        assert!(telegram_temporary(
+            "error sending request: client error (Connect)"
+        ));
+        assert!(!telegram_temporary("Bad Request: file is too big"));
     }
 }

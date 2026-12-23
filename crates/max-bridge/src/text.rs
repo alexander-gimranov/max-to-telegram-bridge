@@ -21,6 +21,22 @@ mod lang {
     pub const LOAD_HISTORY: &str = "Load history";
     pub const RELOAD_HISTORY: &str = "Reload history";
     pub const SIGN_OUT: &str = "Sign out";
+    pub const BOT_COMMANDS_TOPIC: &str = "Bot commands";
+    pub const GROUP_PANEL_SIGN_IN: &str =
+        "MAX is not signed in. Sign in from the private chat with the bot.";
+    pub const GROUP_PRIVATE_READY: &str =
+        "MAX is signed in. Chats and history buttons are in your Telegram group.";
+    pub const DELETE_OLD_TOPICS: &str = "Delete old topics";
+    pub const DELETE_OLD_TOPICS_ASK: &str =
+        "Delete the chat topics here, with their messages? Telegram can't restore them.";
+    pub const GROUP_NOT_READY: &str = "The Telegram group isn't ready. Missing:";
+    pub const GROUP_UNREACHABLE: &str =
+        "The bot can't open the Telegram group. Check TELEGRAM_GROUP_ID and add the bot to the group.";
+    pub const GROUP_GAP_TOPICS: &str = "Topics";
+    pub const GROUP_GAP_ADMIN: &str = "admin role for the bot";
+    pub const GROUP_GAP_MANAGE_TOPICS: &str = "Manage topics";
+    pub const GROUP_GAP_DELETE: &str = "Delete messages";
+    pub const GROUP_GAP_PIN: &str = "Pin messages";
     pub const YES: &str = "Yes";
     pub const NO: &str = "No";
     pub const PANEL_OFF: &str = "MAX is not signed in. Open the page on this computer.";
@@ -113,6 +129,22 @@ mod lang {
     pub const LOAD_HISTORY: &str = "Загрузить историю";
     pub const RELOAD_HISTORY: &str = "Перечитать историю";
     pub const SIGN_OUT: &str = "Выйти";
+    pub const BOT_COMMANDS_TOPIC: &str = "Команды бота";
+    pub const GROUP_PANEL_SIGN_IN: &str =
+        "Сессия MAX не настроена. Войдите из личного чата с ботом.";
+    pub const GROUP_PRIVATE_READY: &str =
+        "Вход в MAX выполнен. Чаты и кнопки истории находятся в вашей группе Telegram.";
+    pub const DELETE_OLD_TOPICS: &str = "Удалить старые темы";
+    pub const DELETE_OLD_TOPICS_ASK: &str =
+        "Удалить здесь темы чатов вместе с сообщениями? Telegram не сможет их восстановить.";
+    pub const GROUP_NOT_READY: &str = "Группа Telegram не готова. Не хватает:";
+    pub const GROUP_UNREACHABLE: &str =
+        "Бот не может открыть группу Telegram. Проверьте TELEGRAM_GROUP_ID и добавьте бота в группу.";
+    pub const GROUP_GAP_TOPICS: &str = "темы";
+    pub const GROUP_GAP_ADMIN: &str = "права администратора у бота";
+    pub const GROUP_GAP_MANAGE_TOPICS: &str = "управление темами";
+    pub const GROUP_GAP_DELETE: &str = "удаление сообщений";
+    pub const GROUP_GAP_PIN: &str = "закрепление сообщений";
     pub const YES: &str = "Да";
     pub const NO: &str = "Нет";
     pub const PANEL_OFF: &str = "Сессия MAX не настроена. Откройте страницу на этом компьютере.";

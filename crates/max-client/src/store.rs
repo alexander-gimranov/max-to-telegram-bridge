@@ -527,6 +527,18 @@ impl Store {
         });
     }
 
+    /// A value that the bridge keeps between runs. An empty value counts as missing.
+    pub fn load_setting(&self, key: &str) -> Option<String> {
+        self.with_conn(|conn| Self::meta_get(conn, key))
+            .ok()
+            .flatten()
+            .filter(|value| !value.is_empty())
+    }
+
+    pub fn save_setting(&self, key: &str, value: &str) {
+        let _ = self.with_conn(|conn| Self::meta_set(conn, key, value));
+    }
+
     pub fn load_offset(&self) -> i64 {
         self.with_conn(|conn| {
             Ok(Self::meta_get(conn, "tg_offset")?
