@@ -444,7 +444,7 @@ fn stall_age_atom(age: Option<u64>) -> u64 {
     age.unwrap_or(STALL_AGE_UNKNOWN)
 }
 
-/// Telegram is up when the last getUpdates call succeeded.
+/// Telegram is down after getUpdates is rejected or fails several times in a row.
 pub fn set_telegram_connected(up: bool) {
     TG_CONNECTED.store(up, Ordering::Relaxed);
 }

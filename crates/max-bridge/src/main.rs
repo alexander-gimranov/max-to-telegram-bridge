@@ -60,6 +60,8 @@ const TELEGRAM_CALL_SECS: u64 = 15;
 const TELEGRAM_FILE_SECS: u64 = 300;
 const TELEGRAM_CONNECT_SECS: u64 = 10;
 const TELEGRAM_BACKOFF_MAX_SECS: u64 = 30;
+// A network error or a 5xx response is reported only after this many failed polls in a row.
+const TELEGRAM_FAILURES_TO_REPORT: u32 = 3;
 const TELEGRAM_CONFLICT: &str = "telegram getUpdates returned 409 Conflict";
 const ERROR_ALERT: u64 = 100;
 // Telegram bots may only set reactions from the Bot API allowlist.
@@ -264,16 +266,6 @@ fn should_log_pause(context: &str, err: Option<&str>, secs: u64) -> bool {
 }
 
 async fn bridge_sleep(context: &str, duration: Duration, err: Option<&str>) {
-    bridge_sleep_gauge(context, duration, err, true).await;
-}
-
-/// `count_error_gauge`: set false when the caller already invoked `record_error` (e.g. getUpdates poll).
-async fn bridge_sleep_gauge(
-    context: &str,
-    duration: Duration,
-    err: Option<&str>,
-    count_error_gauge: bool,
-) {
     let secs = duration.as_secs().max(1);
     if should_log_pause(context, err, secs) || duration >= Duration::from_secs(2) {
         let detail = if let Some(err) = err {
@@ -285,7 +277,7 @@ async fn bridge_sleep_gauge(
         };
         let level = if err.is_some() { "warn" } else { "info" };
         bridge_log_line_level(level, &detail);
-        if err.is_some() && count_error_gauge {
+        if err.is_some() {
             winrunner_events::note_error();
         }
     }
@@ -5760,12 +5752,12 @@ async fn telegram_poll_loop(
         }
     };
     let mut failures: u32 = 0;
+    let mut reported = false;
     loop {
         note_telegram();
         let offset = *offset_rx.borrow_and_update();
         let polled = poll_telegram(&http, &token, offset).await;
         let failed = polled.is_err();
-        winrunner_events::set_telegram_connected(!failed);
         failures = if failed { failures.saturating_add(1) } else { 0 };
         let pause = polled
             .as_ref()
@@ -5776,23 +5768,34 @@ async fn telegram_poll_loop(
             .as_ref()
             .ok()
             .is_some_and(|updates| !updates.is_empty());
-        if failed {
-            if let Err(err) = &polled {
-                record_telegram_poll_error(err);
+        match &polled {
+            Ok(_) => {
+                winrunner_events::set_telegram_connected(true);
+                if reported {
+                    bridge_note!("telegram getUpdates recovered");
+                    reported = false;
+                }
+            }
+            Err(err) => {
+                // A short network drop stays silent. The link gauge follows the same rule.
+                let transient = poll_error_is_transient(err);
+                if !transient || failures >= TELEGRAM_FAILURES_TO_REPORT {
+                    winrunner_events::set_telegram_connected(false);
+                }
+                if !transient {
+                    record_telegram_poll_error(err);
+                    reported = true;
+                } else if failures == TELEGRAM_FAILURES_TO_REPORT {
+                    record_telegram_poll_error(&format!("{err} ({failures} failures in a row)"));
+                    reported = true;
+                }
             }
         }
-        let poll_err = polled.as_ref().err().cloned();
         if poll_tx.send(polled).await.is_err() {
             return false;
         }
         if failed {
-            bridge_sleep_gauge(
-                "telegram getUpdates",
-                Duration::from_secs(pause),
-                poll_err.as_deref(),
-                false,
-            )
-            .await;
+            tokio::time::sleep(Duration::from_secs(pause)).await;
             note_telegram();
             if let Ok(fresh) = telegram_http().await {
                 http = fresh;
@@ -5819,13 +5822,35 @@ async fn telegram_poll_loop(
 // Match the status text poll_telegram writes, not bare digits: the error text
 // carries the request URL, and an offset such as 606502009 contains "502".
 fn error_pause(err: &str) -> u64 {
-    if err.contains(TELEGRAM_CONFLICT) {
+    if let Some(wait) = retry_after(err) {
+        wait
+    } else if err.contains(TELEGRAM_CONFLICT) {
         30
     } else if err.contains("getUpdates returned 502") {
         5
     } else {
         3
     }
+}
+
+// A 4xx response or ok=false means Telegram rejected the request, so waiting for more
+// failures tells nothing new. Network errors and 5xx responses often clear on the next poll.
+fn poll_error_is_transient(err: &str) -> bool {
+    !(err.contains("getUpdates returned 4") || err.contains("with ok=false"))
+}
+
+// Keeps Telegram's description and retry_after from a failed response.
+fn poll_status_error(outcome: &str, body: &Value) -> String {
+    let mut text = format!("telegram getUpdates returned {outcome}");
+    if let Some(description) = body.get("description").and_then(Value::as_str) {
+        text.push_str(": ");
+        text.push_str(description);
+    }
+    let wait = body.pointer("/parameters/retry_after").and_then(Value::as_u64);
+    if let Some(wait) = wait.filter(|_| retry_after(&text).is_none()) {
+        text.push_str(&format!(": retry after {wait}"));
+    }
+    text
 }
 
 // Double the pause after each repeated failure, up to TELEGRAM_BACKOFF_MAX_SECS.
@@ -5909,11 +5934,13 @@ async fn poll_telegram(http: &Http, token: &str, offset: i64) -> Result<Vec<Upda
         ));
     }
     if !status.is_success() {
-        return Err(format!("telegram getUpdates returned {status}"));
+        // A proxy can answer with a non-JSON body. The status alone is enough then.
+        let body: Value = response.json().await.unwrap_or_default();
+        return Err(poll_status_error(&status.to_string(), &body));
     }
     let body: Value = response.json().await.map_err(http_failure)?;
     if body.get("ok").and_then(Value::as_bool) != Some(true) {
-        return Err(format!("telegram getUpdates returned {status} with ok=false"));
+        return Err(poll_status_error(&format!("{status} with ok=false"), &body));
     }
     let updates = serde_json::from_value(body.get("result").cloned().unwrap_or(json!([])))
         .map_err(|err| err.to_string())?;
@@ -6917,6 +6944,34 @@ mod tests {
         assert_eq!(
             error_pause(&format!("{TELEGRAM_CONFLICT}: another bridge is already polling this bot")),
             30
+        );
+    }
+
+    #[test]
+    fn poll_errors_from_the_network_or_the_server_are_transient() {
+        let connect = "error sending request for url (https://api.telegram.org/bot…/getUpdates?offset=4): client error (Connect): operation timed out";
+        assert!(poll_error_is_transient(connect));
+        assert!(poll_error_is_transient("telegram getUpdates returned 502 Bad Gateway"));
+        assert!(!poll_error_is_transient("telegram getUpdates returned 401 Unauthorized"));
+        assert!(!poll_error_is_transient(TELEGRAM_CONFLICT));
+        assert!(!poll_error_is_transient("telegram getUpdates returned 200 OK with ok=false"));
+    }
+
+    #[test]
+    fn a_failed_poll_keeps_the_description_and_retry_after() {
+        let body = json!({"description": "Too Many Requests: retry after 7", "parameters": {"retry_after": 7}});
+        let err = poll_status_error("429 Too Many Requests", &body);
+        assert_eq!(
+            err,
+            "telegram getUpdates returned 429 Too Many Requests: Too Many Requests: retry after 7"
+        );
+        assert_eq!(error_pause(&err), 7);
+        let bare = json!({"parameters": {"retry_after": 45}});
+        let err = poll_status_error("429 Too Many Requests", &bare);
+        assert_eq!(backoff_pause(error_pause(&err), 3), 45);
+        assert_eq!(
+            poll_status_error("502 Bad Gateway", &Value::Null),
+            "telegram getUpdates returned 502 Bad Gateway"
         );
     }
 

@@ -61,7 +61,7 @@ MODE=Thread
 | Файл | Содержимое |
 | --- | --- |
 | `var/bridge.log` | Операторские строки (`bridge: listening`, сессия MAX, reconnect, catch-up). Дублируются в stderr с flush после каждой строки (WinRunner, `Start-Process` с перенаправлением). |
-| `var/errors.log` | Сбои Telegram и MAX с меткой UTC (не каждая операционная строка). |
+| `var/errors.log` | Сбои Telegram и MAX с меткой UTC (не каждая операционная строка). Сетевая ошибка или ответ 5xx от `getUpdates` попадает сюда только после 3 сбоев подряд. |
 | `var/bridge.log.prev`, `var/errors.log.prev` | Предыдущий запуск после ротации. |
 
 Необязательно: `BRIDGE_LOG_FILE` — путь операторского журнала. `MAX_VAR` — каталог для `bridge.log`, `errors.log`, сессии и lock, если отдельные пути не заданы.

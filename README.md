@@ -61,7 +61,7 @@ By default the bridge writes under `var/` next to the executable (or under `MAX_
 | File | Content |
 | --- | --- |
 | `var/bridge.log` | Operator lines (`bridge: listening`, MAX session, reconnect, catch-up). Also copied to stderr with flush after each line when WinRunner or `Start-Process` redirects stderr. |
-| `var/errors.log` | Telegram and MAX failures with a UTC timestamp (not every operational line). |
+| `var/errors.log` | Telegram and MAX failures with a UTC timestamp (not every operational line). A network error or 5xx response from `getUpdates` appears only after 3 failures in a row. |
 | `var/bridge.log.prev`, `var/errors.log.prev` | Previous run after rotation. |
 
 Optional: `BRIDGE_LOG_FILE` overrides the operator log path. `MAX_VAR` sets the directory for `bridge.log`, `errors.log`, session data, and locks when paths are not set individually.
