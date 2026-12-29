@@ -98,6 +98,8 @@ const TELEGRAM_POLL_SECS: u64 = 25;
 const TELEGRAM_POLL_LIMIT_SECS: u64 = TELEGRAM_POLL_SECS + 10;
 const TELEGRAM_CALL_SECS: u64 = 15;
 // Photo and video uploads outlive a normal Bot API call.
+// MAX takes a while to process a video before it can be attached.
+const VIDEO_READY_WAIT: Duration = Duration::from_secs(30);
 const TELEGRAM_FILE_SECS: u64 = 300;
 const TELEGRAM_CONNECT_SECS: u64 = 10;
 const TELEGRAM_BACKOFF_MAX_SECS: u64 = 30;
@@ -4208,36 +4210,58 @@ async fn send_telegram_media(
             )
             .await?
         }
-        Media::Video { .. } => {
-            // MAX marks many short square clips (including Telegram GIFs) as
-            // videoType=1. Prefer animation so they stay rectangular in TG.
-            match telegram_file(
-                http,
-                &config.token,
-                "sendAnimation",
-                fields.clone(),
-                "animation",
-                "animation.mp4",
-                "video/mp4",
-                bytes,
-            )
-            .await
-            {
-                Ok(sent) => sent,
-                Err(err) => {
-                    bridge_note!("animation send failed: {err}");
-                    telegram_file(
-                        http,
-                        &config.token,
-                        "sendVideo",
-                        fields,
-                        "video",
-                        "video.mp4",
-                        "video/mp4",
-                        bytes,
-                    )
-                    .await?
+        Media::Video { video_type, .. } => {
+            // Round MAX clips (videoType=1) go out as Telegram video notes, which
+            // Telegram shows as circles. Other clips, and a rejected video note,
+            // use animation so they stay rectangular in TG.
+            let mut round = None;
+            if matches!(video_type, Some(1)) {
+                match telegram_file(
+                    http,
+                    &config.token,
+                    "sendVideoNote",
+                    fields.clone(),
+                    "video_note",
+                    "video_note.mp4",
+                    "video/mp4",
+                    bytes,
+                )
+                .await
+                {
+                    Ok(sent) => round = Some(sent),
+                    Err(err) => bridge_note!("video note send failed: {err}"),
                 }
+            }
+            match round {
+                Some(sent) => sent,
+                None => match telegram_file(
+                    http,
+                    &config.token,
+                    "sendAnimation",
+                    fields.clone(),
+                    "animation",
+                    "animation.mp4",
+                    "video/mp4",
+                    bytes,
+                )
+                .await
+                {
+                    Ok(sent) => sent,
+                    Err(err) => {
+                        bridge_note!("animation send failed: {err}");
+                        telegram_file(
+                            http,
+                            &config.token,
+                            "sendVideo",
+                            fields,
+                            "video",
+                            "video.mp4",
+                            "video/mp4",
+                            bytes,
+                        )
+                        .await?
+                    }
+                },
             }
         }
     };
@@ -7240,27 +7264,27 @@ async fn send_video_on_tcp(
         started.elapsed().as_millis()
     );
     let ready = link
-        .wait_video_ready(video_id, Duration::from_secs(8))
+        .wait_video_ready(video_id, VIDEO_READY_WAIT)
         .await
         .map_err(|err| err.to_string())?;
     bridge_note!(
         "video ready={ready} video_id={video_id} ms={}",
         started.elapsed().as_millis()
     );
-    let sent = link
-        .finish_video(
-            chat_id,
-            text,
-            reply_to,
-            video_id,
-            &token,
-            Some(0),
-            None,
-            &photos,
-        )
+    let sent = match link
+        .finish_video(chat_id, text, reply_to, video_id, &token, Some(0), None, &photos)
         .await
-        .map(|stamp| stamp.map(|(id, _)| id))
-        .map_err(|err| err.to_string())?;
+    {
+        Err(err) if voice_rejected(&err) => {
+            bridge_note!("video not ready yet, retrying: {err}");
+            tokio::time::sleep(Duration::from_secs(3)).await;
+            link.finish_video(chat_id, text, reply_to, video_id, &token, Some(0), None, &photos)
+                .await
+        }
+        other => other,
+    }
+    .map(|stamp| stamp.map(|(id, _)| id))
+    .map_err(|err| err.to_string())?;
     bridge_note!(
         "max video sent id={sent:?} note=false ms={}",
         started.elapsed().as_millis()
@@ -7297,27 +7321,27 @@ async fn send_video_note_on_tcp(
         started.elapsed().as_millis()
     );
     let ready = link
-        .wait_video_ready(video_id, Duration::from_secs(8))
+        .wait_video_ready(video_id, VIDEO_READY_WAIT)
         .await
         .map_err(|err| err.to_string())?;
     bridge_note!(
         "video_note ready={ready} video_id={video_id} ms={}",
         started.elapsed().as_millis()
     );
-    let sent = link
-        .finish_video(
-            chat_id,
-            "",
-            reply_to,
-            video_id,
-            &token,
-            Some(1),
-            thumbhash.as_deref(),
-            &photos,
-        )
+    let sent = match link
+        .finish_video(chat_id, "", reply_to, video_id, &token, Some(1), thumbhash.as_deref(), &photos)
         .await
-        .map(|stamp| stamp.map(|(id, _)| id))
-        .map_err(|err| err.to_string())?;
+    {
+        Err(err) if voice_rejected(&err) => {
+            bridge_note!("video_note not ready yet, retrying: {err}");
+            tokio::time::sleep(Duration::from_secs(3)).await;
+            link.finish_video(chat_id, "", reply_to, video_id, &token, Some(1), thumbhash.as_deref(), &photos)
+                .await
+        }
+        other => other,
+    }
+    .map(|stamp| stamp.map(|(id, _)| id))
+    .map_err(|err| err.to_string())?;
     bridge_note!(
         "max video_note sent id={sent:?} ms={}",
         started.elapsed().as_millis()
